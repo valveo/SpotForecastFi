@@ -1,10 +1,18 @@
 # SpotForecast FI – projektisuunnitelma
-10.12.2026 | Versio 1.2
+10.12.2026 | Versio 1.3
 
 ## 1. Tavoite ja rajaus
 Avoimen lähdekoodin järjestelmä Suomen FI-hinta-alueen pörssisähkön vuorokausimarkkinahinnan ennustamiseen. Kuka tahansa voi asentaa sen omalle palvelimelleen Docker-konteilla ja käyttää miten haluaa. Ensisijainen käyttötarkoitus on kulutuksen ohjaus (esim. lämminvesi, sähköauto, lämmitys): tärkeintä on tunnistaa tulevat halvat ja kalliit jaksot, ei osua jokaiseen hintaan täsmälleen.
 
-Ensimmäinen versio: 72 h, tuntitason ennuste, vahvistetut varttihinnat erillisenä sarjana; 7 vrk päivätason ennuste myöhemmin. Varttiennuste vasta kun sen lisäarvo on testattu. Kaikki laskenta verottomina EUR/MWh; käyttöliittymä muuntaa snt/kWh (EUR/MWh / 10) ja haluttaessa voimassa olevan ALV:n. Siirto, marginaali ja sähkövero eivät kuulu spot-hintaan. Negatiiviset hinnat säilytetään.
+Ensimmäinen versio: 72 h, tuntitason ennuste, vahvistetut varttihinnat erillisenä sarjana; 7 vrk päivätason ennuste myöhemmin. Varttiennuste vasta kun sen lisäarvo on testattu. Varsinainen spot-ennuste, koulutus ja markkinahintadata säilyvät verottomina EUR/MWh; käyttöliittymä muuntaa snt/kWh (EUR/MWh / 10). Käyttäjä voi jo MVP:ssä määritellä oman sähkösopimuksensa myyntimarginaalin, muuttuvan sähkönsiirtohinnan, sähköveron ja ALV-kannan. Palvelu näyttää erikseen spot-hinnan ja jokaisen hintakomponentin sekä niiden summan (kokonaishinta verottomana ja verollisena). Negatiiviset spot- ja kokonaishinnat säilytetään, eikä käyttäjän asetukset vaikuta itse markkinahintaennusteeseen.
+
+### Käyttäjän hintaprofiili (MVP)
+- Myyntimarginaali, siirtomaksu ja sähkövero (sisältäen käyttäjän halutessa huoltovarmuusmaksun): käyttäjän itse syöttämät snt/kWh-arvot. Ei automaattista tariffi- tai verotietojen hakua eikä oletusta käyttäjän sopimuksesta.
+- Kullekin maksulle valitaan, onko syötetty arvo veroton vai sisältääkö se ALV:n. Käyttäjä syöttää ALV-kannan prosentteina; verolliset syötteet normalisoidaan verottomiksi jakamalla luvulla (1 + ALV/100). Sama ALV lisätään laskettuun verottomaan kokonaisuuteen vain kerran. Käyttäjän vastuulla on syöttää oman laskunsa mukaiset arvot.
+- Siirtohinta voi olla kiinteä tai päivään, yöhön, viikonpäivään ja tarvittaessa kauteen sidottu. Tariffijaksoille määritellään yksiselitteiset paikallisajan (Europe/Helsinki) rajat, oletushinta ja mahdolliset poikkeukset; päällekkäiset tai kattamattomat säännöt hylätään. Kesäaika huomioidaan.
+- Laskenta per jakso: spot_snt = spot_eur_mwh / 10; total_net = spot_snt + margin_net + transfer_net + electricity_tax_net; vat = total_net × vat_rate / 100; total_gross = total_net + vat. Samat lisät sovelletaan ennusteen ala- ja ylärajaan. Pyöristys vasta näyttövaiheessa.
+- Erittelyssä näytetään spot, myyntimarginaali, siirto, sähkövero, ALV, veroton summa ja verollinen summa. Käyttäjä voi kytkeä kokonaishintanäkymän päälle tai pois. Asetukset tallennetaan paikallisesti eikä niitä välitetä tietolähteille.
+- Oletuksena spot-näkymä; lisämaksut eivät ole tiedossa ennen käyttäjän syöttämistä. Puuttuvaa asetusta ei tulkita todelliseksi nollamaksuksi; nolla voidaan syöttää erikseen. Vahvistetulle ja ennustetulle hinnalle käytetään samaa hintaprofiilia. Kokonaishinnaksi kutsutaan tässä muuttuvaa, kulutuksesta riippuvaa yksikköhintaa; kiinteät kuukausimaksut ja tehomaksut eivät kuulu siihen eivätkä optimointiin.
 
 Seuraavan päivän hinnat julkaistaan tavallisesti noin klo 13.55 Suomen aikaa (Nord Poolin normaali tulosaika 12.55 CET); datantoimittajan viive ja poikkeustilanteet huomioidaan. Vahvistetuksi merkitään vain todella saatu hinta, ei kellonaikaolettaman perusteella. Lähde: https://support.nordpoolgroup.com/support/solutions/articles/8000077444-about-the-day-ahead-auction-in-nordics-baltics. Jo julkaistua hintaa ei ennusteta, joten varsinainen ennustetehtävä on toimituspäivät, joiden hintaa ei vielä tiedetä: D+1 ennen julkaisua, D+2 ja D+3. MVP:n 72 h on liukuva aikaväli ennustehetkestä; D+3 ei aina mahdu kokonaan mukaan. Toimituspäivän mittarit lasketaan vain kokonaisille päiville tai raportoidaan erikseen osapäivistä.
 
@@ -100,6 +108,7 @@ Piirreskeema versioidaan, ja malli kieltäytyy ajamasta väärällä skeemalla. 
 - model_versions: version, origin (release/local), training_cutoff, feature_schema, artifact_path, sha256, metrics, active.
 - price_forecasts: model_version, issued_at, valid_from, valid_to, p10, p50, p90, p_negative, p_high, feature_run_ids.
 - evaluation: model_version, issued_at, valid_from, actual, errors, delivery_day_offset.
+- tariff_profiles: id, name, margin_snt_kwh, electricity_tax_snt_kwh, transfer_default_snt_kwh, transfer_rules (paikallisajan aikataulut), vat_rate, input_vat_flags, valid_from, valid_to, updated_at. Arvot validoidaan, versioidaan ja säilytetään asennuskohtaisesti; hintaprofiilin muuttaminen ei muuta alkuperäisiä spot-hintoja tai ennusteita. Historialliseen kustannuslaskentaan käytetään ajanjaksolle voimassa ollutta profiilia.
 
 UTC tietokannassa; Europe/Helsinki käyttöliittymässä, kesäaika 23/25 h vuorokaudet huomioitava. Avaimet ja indeksit lähteen, alueen, voimassaoloajan ja ennusteajon mukaan. Idempotentti tuonti. Älä ylikirjoita vanhoja ennusteita. `issued_at` puuttuu usein: reaaliaikaisessa keräyksessä tallenna aina `retrieved_at` ja käytä saatavuusrajana konservatiivisesti myöhäisempää tunnetuista julkaisu- ja hakuajoista. Raakavastaukset pakattuna auditointia varten. Historiallisessa tuonnissa erotetaan alkuperäinen, todennettavissa oleva saatavuusaika nykyisestä tuontiajasta: `available_at` ja sen peruste (`availability_basis`) tallennetaan, eikä pelkkää mallin alustusaikaa pidetä julkaisuhetkenä. Jos saatavuutta ei voida luotettavasti osoittaa, havaintoa ei käytetä backtestissä. `retrieved_at` säilyy aina todellisena hakuhetkenä. Jälkikäteen tuodun arkiston backtestissä käytetään dokumentoitua konservatiivista `available_at`-arvoa, ei nykyistä tuontiaikaa. Raakadatasta säilytetään oletuksena 90 päivää (konfiguroitava), normalisoitu ennustearkisto säilytetään koulutusta varten; pakkaus, deduplikointi, levytilahälytys ja säilytysrajat toteutetaan. Säilytys huomioi lähteiden käyttöehdot.
 
@@ -128,27 +137,31 @@ Ensisijaiset mittarit (kulutuksen ohjaus):
 - Halvimpien tuntien osuma: ennusteen valitsemat N halvinta tuntia osuvat toteutuneiden 2N halvimman joukkoon (osuus päivistä).
 - Päivän sisäinen järjestys: Spearman-korrelaatio ennusteen ja toteuman välillä.
 - Halvimman yhtäjaksoisen 3 h jakson aloitushetken virhe.
-- Taloudellinen ohjaushyöty (regret): ennusteen valitseman toteutuneen kulutusjakson kustannus miinus jälkikäteen optimaalisen sallitun jakson kustannus (EUR ja snt/kWh). Verrataan lisäksi kiinteään yöajoitukseen ja yksinkertaisiin vertailumalleihin. Käytä samaa päätöshetkeä, energiaa, tehoa, määräaikaa ja sallittuja ajankohtia kaikille vertailuille; laske kustannus vahvistetuista toteutuneista hinnoista alkuperäisellä resoluutiolla; simuloi myös uudelleenajoitus hintojen vahvistuessa. Raportoi absoluuttinen kustannusero myös negatiivisilla hinnoilla.
+- Taloudellinen ohjaushyöty (regret): ennusteen valitseman toteutuneen kulutusjakson kustannus miinus jälkikäteen optimaalisen sallitun jakson kustannus (EUR ja snt/kWh). Verrataan lisäksi kiinteään yöajoitukseen ja yksinkertaisiin vertailumalleihin. Käytä samaa päätöshetkeä, energiaa, tehoa, määräaikaa ja sallittuja ajankohtia kaikille vertailuille; laske kustannus vahvistetuista toteutuneista hinnoista alkuperäisellä resoluutiolla; simuloi myös uudelleenajoitus hintojen vahvistuessa. Raportoi absoluuttinen kustannusero myös negatiivisilla hinnoilla. Ennustemallin vertailumittarit perustuvat spot-hintaan; kulutuksen ohjauksen kustannusvertailu voidaan laskea myös käyttäjän hintaprofiililla, jolloin aikavaihteluun sidottu siirtomaksu huomioidaan samoilla ehdoilla kaikille vertailuille.
 
 Toissijaiset: MAE snt/kWh, RMSE, bias, pinball loss, P10–P90-kattavuus (tavoite noin 80 %), Brier score, hintapiikkien precision/recall (todennäköisyysmittarit vasta luokittelijoiden valmistuttua). Kaikkia verrataan samoilla testiriveillä perusmalliin.
 
 MVP hyväksytään, kun datakeruu on toistettava, tietovuototestit läpäisty ja malli voittaa perusmallin halvimpien tuntien osumassa ja MAE:ssa D+2:lle; tavoite vähintään 10 % parannus, ei lupaus. Regret raportoidaan samoilla testiriveillä ja sen tulee olla vertailumallia pienempi ennen kulutuksen ohjaukseen suosittelemista. Mittarit julkaistaan mallin mukana Releasessa.
 
-Testaa myös aikavyöhyke, negatiiviset hinnat, sivutus, puuttuvat arvot, API:n virheet ja käyttörajat, tuoreus, mallin lataus ja tarkistussumma, väärän skeeman hylkäys sekä palautus aiempaan malliversioon. CI ajaa testit ja rakentaa imaget jokaisesta PR:stä; amd64- ja arm64-ajot sekä muistinkäyttö testataan ennen julkaisua. Testataan myös puuttuvien lähteiden varamalli, uuden asennuksen historiatuonti ja häiriötilanteen palautuminen.
+Testaa myös aikavyöhyke, negatiiviset hinnat, sivutus, puuttuvat arvot, API:n virheet ja käyttörajat, tuoreus, mallin lataus ja tarkistussumma, väärän skeeman hylkäys sekä palautus aiempaan malliversioon. Testaa lisäksi käyttäjän hintaprofiilit: verolliset ja verottomat syötteet, ALV:n lisääminen vain kerran, negatiivinen spot-hinta, päivä-/yötariffin vaihtuminen ja kesäaika, hintakomponenttien summa sekä puuttuvat/virheelliset arvot. CI ajaa testit ja rakentaa imaget jokaisesta PR:stä; amd64- ja arm64-ajot sekä muistinkäyttö testataan ennen julkaisua. Testataan myös puuttuvien lähteiden varamalli, uuden asennuksen historiatuonti ja häiriötilanteen palautuminen.
 
 ## 10. Rajapinta ja käyttöliittymä
 GET /api/v1/prices?start=&end= – vahvistetut hinnat
 GET /api/v1/forecast?hours=72&resolution=60 – ennuste, empiirinen haarukka MVP:ssä, kvantiilit myöhemmin
 GET /api/v1/timeline?hours=72 – yhtenäinen vahvistettujen varttihintojen ja tuntiennusteiden sarja; vahvistettu hinta syrjäyttää ennusteen samalla jaksolla
 GET /api/v1/cheap-periods?hours=3&within=48 – halvimmat yhtäjaksoiset jaksot
+GET /api/v1/tariff-profile – käyttäjän hintaprofiili
+PUT /api/v1/tariff-profile – validoitu hintaprofiilin päivitys (vain valtuutettu paikallinen ylläpitäjä)
 GET /api/v1/ha/sensor – Home Assistantin REST-sensorille sopiva tiivis vastaus (nykyhinta, seuraavat tunnit, halvin jakso)
 GET /api/v1/production/forecast – tuuli, aurinko ja kulutus
 GET /api/v1/metrics – mallin toteutunut tarkkuus
 GET /health – riippuvuudet, datan tuoreus, aktiivinen malli
 
+Hintarajapintojen oletus säilyy spot-hintana. Valinnaisella price_mode=total-parametrilla /timeline-, /prices-, /forecast-, /cheap-periods- ja /ha/sensor-endpointit palauttavat hintaprofiilin perusteella lasketun hinnan sekä erittelyn (spot, margin, transfer, electricity_tax, vat, total_net, total_gross; snt/kWh) ja profiilin tunnisteen/version. Halvimpien jaksojen vertailu käyttää valittua hintatilaa ja aikavaihtelun huomioivaa siirtomaksua; laskenta painotetaan jakson kestolla ja tariffirajan ylittävät jaksot jaetaan tarvittaessa, ennusteen tuntiresoluutiota muuttamatta. Puutteellisella profiililla kokonaishinta on unavailable, mutta spot-hinta näytetään normaalisti.
+
 Kaikki vastaukset sisältävät aikaleimat, yksiköt, lähteet, malliversion ja tilan (confirmed/forecast/stale/degraded/unavailable). Puuttuvat ennustearvot ja vielä toteuttamattomat todennäköisyydet palautetaan null-arvoina; ei teeskennellä tarkempaa resoluutiota. API:n käyttö Home Assistantissa: https://www.home-assistant.io/integrations/rest/. Dokumentaatio FastAPI OpenAPI.
 
-MVP: Home Assistant REST-sensorit ja valmis esimerkkikonfiguraatio (esim. ApexCharts-kortti) README:ssä, sekä yksi staattinen ECharts-sivu (vahvistettu yhtenäinen, ennuste katkoviiva, haarukka varjostettuna). Myöhemmin Vue-käyttöliittymä: 7 päivän näkymä, tuuli/kulutus, ennustevirheiden raportti, mallin ja lähteiden tila.
+MVP: Home Assistant REST-sensorit ja valmis esimerkkikonfiguraatio (esim. ApexCharts-kortti) README:ssä, sekä yksi staattinen ECharts-sivu (vahvistettu yhtenäinen, ennuste katkoviiva, haarukka varjostettuna). MVP:n asetussivulla käyttäjä syöttää ja muokkaa marginaalin, siirtohinnan (kiinteä tai ajastettu), sähköveron ja ALV:n, valitsee verollisen/verottoman syötteen ja vaihtaa spot- sekä kokonaishintanäkymän välillä. Kuvaajan työkaluvihje ja taulukko erittelevät komponentit; Home Assistant voi valita kumman tahansa hintatilan. Myöhemmin Vue-käyttöliittymä: 7 päivän näkymä, tuuli/kulutus, ennustevirheiden raportti, mallin ja lähteiden tila.
 
 ## 11. Projektirakenne
     spotforecast/
@@ -179,7 +192,7 @@ API-avaimet `.env`-tiedostossa (ei Git-repoon, `.env.example` mallina). Tietokan
 | 1, 1–2 pv | Repo, lisenssi, Docker Compose, DB-skeema, CI | `docker compose up` toimii puhtaalla koneella |
 | 2, 2–4 pv | Kerääjät, ENTSO-E-hintahistoria (FI + naapurit), käyttökatkot, Open-Meteo Single Runs, toteutunut kulutus | Tuore ja auditoitava data, rajapintatestit |
 | 3, 3–5 pv | Perusmallit, WeatherModel, sääpohjainen backtest, LightGBM P50 ja regret | Aikajaksotettu backtest ja ensisijaiset mittarit |
-| 4, 2–3 pv | FastAPI, HA-sensori, staattinen kuvaajasivu | HA näyttää ennusteen, API dokumentoitu |
+| 4, 2–3 pv | FastAPI, HA-sensori, staattinen kuvaajasivu, hintaprofiili ja erittely | HA näyttää ennusteen, käyttäjän kokonaiskustannukset ja parametrit toimivat, API dokumentoitu |
 | 5, 2–3 pv | Allekirjoitettu mallijulkaisu, turvallinen mallin lataus, valinnainen trainer, arm64-testit | Uusi asennus ennustaa ilman omaa historiaa |
 | 6, 4–8 pv | GridModel arkiston riittäessä, kvantiilit, luokittelijat, 7 vrk, Vue-UI, HA-lisäosa | Parannus todistettu, epävarmuus kalibroitu |
 
