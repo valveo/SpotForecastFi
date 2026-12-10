@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from spotforecast.collectors.entsoe import PriceResponse
 from spotforecast.db.models import MarketPrice, SourceRun
+from spotforecast.db.session import batches
 
 
 def store_prices(conn: Connection, response: PriceResponse, source: str = "entsoe") -> int:
@@ -28,29 +29,31 @@ def store_prices(conn: Connection, response: PriceResponse, source: str = "entso
     ).scalar()
     if not response.points:
         return 0
-    stmt = insert(MarketPrice).values(
-        [
-            {
-                "area": p.area,
-                "valid_from": p.valid_from,
-                "valid_to": p.valid_to,
-                "price_eur_mwh": p.price_eur_mwh,
-                "received_at": response.retrieved_at,
-                "source": source,
-                "run_id": run_id,
-            }
-            for p in response.points
-        ]
-    )
-    # Confirmed prices should not change; if a source corrects one, keep the correction.
-    stmt = stmt.on_conflict_do_update(
-        constraint="uq_market_prices_key",
-        set_={
-            "price_eur_mwh": stmt.excluded.price_eur_mwh,
-            "received_at": stmt.excluded.received_at,
-            "run_id": stmt.excluded.run_id,
-        },
-        where=MarketPrice.price_eur_mwh.is_distinct_from(stmt.excluded.price_eur_mwh),
-    )
-    conn.execute(stmt)
-    return len(response.points)
+    # The same interval twice in one statement would fail ON CONFLICT; keep the last.
+    points = list({(p.area, p.valid_from, p.valid_to): p for p in response.points}.values())
+    values = [
+        {
+            "area": p.area,
+            "valid_from": p.valid_from,
+            "valid_to": p.valid_to,
+            "price_eur_mwh": p.price_eur_mwh,
+            "received_at": response.retrieved_at,
+            "source": source,
+            "run_id": run_id,
+        }
+        for p in points
+    ]
+    for batch in batches(values):
+        stmt = insert(MarketPrice).values(batch)
+        # Confirmed prices should not change; if a source corrects one, keep the correction.
+        stmt = stmt.on_conflict_do_update(
+            constraint="uq_market_prices_key",
+            set_={
+                "price_eur_mwh": stmt.excluded.price_eur_mwh,
+                "received_at": stmt.excluded.received_at,
+                "run_id": stmt.excluded.run_id,
+            },
+            where=MarketPrice.price_eur_mwh.is_distinct_from(stmt.excluded.price_eur_mwh),
+        )
+        conn.execute(stmt)
+    return len(points)

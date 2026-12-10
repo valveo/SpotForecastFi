@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from spotforecast.evaluation.backtest import decision_times, run_backtest, summarise
+from spotforecast.evaluation.backtest import compare, decision_times, run_backtest, summarise
 from spotforecast.evaluation.metrics import (
     block_cost,
     cheapest_block_start,
@@ -14,8 +14,16 @@ from spotforecast.evaluation.metrics import (
     score_day,
     spearman,
 )
-from spotforecast.models.baselines import median_4_weeks, same_hour_last_week
-from spotforecast.timeutil import day_hours, last_known_day, prices_known_at, to_hourly
+from spotforecast.models.baselines import known_prices, median_4_weeks, same_hour_last_week
+from spotforecast.timeutil import (
+    HELSINKI,
+    day_hours,
+    known_cutoff,
+    last_known_day,
+    prices_known_at,
+    same_local_time_weeks_before,
+    to_hourly,
+)
 
 UTC = "UTC"
 
@@ -65,6 +73,51 @@ def test_to_hourly_time_weighted():
     )
     hourly = to_hourly(rows)
     assert list(hourly) == [5.0]  # the incomplete 01:00 hour is dropped
+
+
+def quarters(start, prices):
+    vf = pd.date_range(pd.Timestamp(start), periods=len(prices), freq="15min")
+    return pd.DataFrame({"valid_from": vf, "valid_to": vf + pd.Timedelta(minutes=15), "price": prices})
+
+
+def test_to_hourly_rejects_duplicates_and_gaps():
+    full = quarters("2026-12-10T00:00Z", [10, 20, 30, 40])
+    # One quarter missing and another duplicated: the summed duration is still one hour.
+    broken = pd.concat([full.iloc[[0, 1, 2, 2]]])
+    assert to_hourly(broken).empty
+    # An exact duplicate of a whole hour is ambiguous too.
+    assert to_hourly(pd.concat([full, full])).empty
+    assert list(to_hourly(full)) == [25.0]
+
+
+def test_to_hourly_mixed_resolution_prefers_quarters():
+    q = quarters("2026-12-10T00:00Z", [10, 20, 30, 40])
+    hourly = pd.DataFrame(
+        {
+            "valid_from": [pd.Timestamp("2026-12-10T00:00Z")],
+            "valid_to": [pd.Timestamp("2026-12-10T01:00Z")],
+            "price": [99.0],
+        }
+    )
+    assert list(to_hourly(pd.concat([hourly, q]))) == [25.0]
+    # A half-hour plus two quarters also tiles the hour exactly.
+    mixed = pd.concat([hourly.assign(valid_to=pd.Timestamp("2026-12-10T00:30Z"), price=10.0), q.iloc[2:]])
+    assert list(to_hourly(mixed)) == [pytest.approx((10 * 2 + 30 + 40) / 4)]
+
+
+def test_to_hourly_dst_days():
+    for day, n in ((date(2026, 3, 29), 23), (date(2026, 10, 25), 25)):
+        hours = day_hours(day)
+        rows = quarters(hours[0], list(range(4 * n)))
+        assert len(to_hourly(rows)) == n
+
+
+def test_block_cost_requires_exact_coverage():
+    raw = quarters("2026-12-10T00:00Z", list(range(12)))
+    assert block_cost(raw, pd.Timestamp("2026-12-10T00:00Z"), 3) == pytest.approx(5.5)
+    dup = pd.concat([raw.drop(index=5), raw.iloc[[4]]])
+    with pytest.raises(ValueError):
+        block_cost(dup, pd.Timestamp("2026-12-10T00:00Z"), 3)
 
 
 def test_cheapest_hours_and_spearman():
@@ -121,6 +174,44 @@ def test_baselines_use_only_known_prices():
     assert (median_4_weeks(poisoned, decision, targets) < 1e6).all()
 
 
+def test_known_cutoff_on_spring_dst_day():
+    # 29.3.2026 has 23 hours. At 15:00 on 28.3 its prices are public, but not 30.3 00:00 local.
+    decision = pd.Timestamp("2026-03-28T15:00", tz=HELSINKI).tz_convert(UTC)
+    assert known_cutoff(decision) == day_hours(date(2026, 3, 30))[0]
+    prices = synthetic_prices(days=40, start="2026-03-01T00:00Z")
+    assert known_prices(prices, decision).index.max() == day_hours(date(2026, 3, 29))[-1]
+
+
+def test_known_cutoff_on_autumn_dst_day():
+    decision = pd.Timestamp("2026-10-24T15:00", tz=HELSINKI).tz_convert(UTC)
+    prices = synthetic_prices(days=60, start="2026-09-01T00:00Z")
+    known = known_prices(prices, decision)
+    assert known.index.max() == day_hours(date(2026, 10, 25))[-1]  # all 25 hours of 25.10
+    assert len(day_hours(date(2026, 10, 25))) == 25
+
+
+def test_weekly_lag_keeps_local_hour_across_dst():
+    # A week after the spring change, 04:00 local maps to 04:00 local, not 05:00.
+    t = pd.Timestamp("2026-04-05T04:00", tz=HELSINKI).tz_convert(UTC)
+    assert same_local_time_weeks_before(t, 1).tz_convert(HELSINKI).hour == 4
+    # 03:00 on 29.3 did not exist.
+    assert (
+        same_local_time_weeks_before(pd.Timestamp("2026-04-05T03:00", tz=HELSINKI).tz_convert(UTC), 1) is None
+    )
+    # 25.10 03:00 occurred twice; a winter-time target picks the winter-time occurrence.
+    t = pd.Timestamp("2026-11-01T03:00", tz=HELSINKI).tz_convert(UTC)
+    assert same_local_time_weeks_before(t, 1) == pd.Timestamp("2026-10-25T01:00Z")
+    # The baseline falls back to two weeks for the missing hour.
+    prices = synthetic_prices(days=50, start="2026-03-01T00:00Z")
+    decision = pd.Timestamp("2026-04-03T08:00Z")
+    targets = day_hours(date(2026, 4, 5))
+    out = same_hour_last_week(prices, decision, targets)
+    t3 = pd.Timestamp("2026-04-05T03:00", tz=HELSINKI).tz_convert(UTC)
+    assert out[t3] == prices[pd.Timestamp("2026-03-22T03:00", tz=HELSINKI).tz_convert(UTC)]
+    t10 = pd.Timestamp("2026-04-05T10:00", tz=HELSINKI).tz_convert(UTC)
+    assert out[t10] == prices[pd.Timestamp("2026-03-29T10:00", tz=HELSINKI).tz_convert(UTC)]
+
+
 def test_backtest_end_to_end_with_leakage_check():
     prices = synthetic_prices()
     raw = raw_from(prices)
@@ -139,3 +230,44 @@ def test_backtest_end_to_end_with_leakage_check():
     perfect = summarise(run_backtest(oracle_that_peeks, prices, raw, first, last))
     assert (perfect["regret3_eur_mwh"].abs() < 1e-9).all()
     assert (perfect["mae_eur_mwh"] < summary["mae_eur_mwh"]).all()
+
+
+def test_backtest_reports_skipped_days_and_compares_on_common_sample():
+    prices = synthetic_prices()
+    raw = raw_from(prices)
+    first, last = date(2026, 10, 1), date(2026, 10, 20)
+    good = partial(same_hour_last_week, prices)
+    hard_days = {date(2026, 10, 10), date(2026, 10, 15)}
+
+    def avoids_hard_days(decision, hours):
+        if hours[0].tz_convert(HELSINKI).date() in hard_days:
+            return pd.Series(dtype=float)
+        out = good(decision, hours)
+        if hours[0].tz_convert(HELSINKI).date() == date(2026, 10, 12):
+            out.iloc[:3] = np.nan  # degraded: three hours missing
+        return out
+
+    full = run_backtest(good, prices, raw, first, last)
+    picky = run_backtest(avoids_hard_days, prices, raw, first, last)
+    statuses = picky.groupby("status").size().to_dict()
+    assert statuses["no_forecast"] == 2 * 3  # two days, each forecast at offsets 1..3
+    assert statuses["partial_forecast"] == 3
+    assert len(picky) == len(full) == 60
+
+    s = summarise(picky)
+    assert (s["eligible"] == 20).all()
+    assert (s["days"] == 17).all()
+    assert s["coverage"].tolist() == pytest.approx([17 / 20] * 3)
+
+    # Missing actuals are not the model's fault: such days are not counted against coverage.
+    gappy = prices.drop(day_hours(date(2026, 10, 18))[:2])
+    s2 = summarise(run_backtest(good, gappy, raw_from(gappy), first, last))
+    assert (s2["no_actuals"] == 1).all()
+    assert s2["coverage"].tolist() == pytest.approx([1.0] * 3)
+
+    both = compare({"full": full, "picky": picky})
+    assert (both["full"]["common_days"] == 17).all()
+    assert (both["picky"]["common_days"] == 17).all()
+    assert (both["full"]["days"] == 20).all()
+    # On the identical days the two models' scores are identical.
+    assert both["full"]["mae_eur_mwh"].tolist() == pytest.approx(both["picky"]["mae_eur_mwh"].tolist())

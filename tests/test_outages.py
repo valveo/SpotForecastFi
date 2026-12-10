@@ -148,6 +148,36 @@ def test_partial_hour_is_time_weighted(db):
 
 
 @needs_db
+def test_rescheduled_revision_hides_old_interval(db):
+    # Revision 2 moves the outage to the next week: the old interval must no longer count.
+    _store(db, outage_doc(), T - timedelta(days=9))
+    _store(
+        db,
+        outage_doc(
+            revision=2, created="2026-12-05T00:00:00Z", start="2026-12-17T00:00Z", end="2026-12-17T04:00Z"
+        ),
+        T,
+    )
+    with db.connect() as conn:
+        old = unavailable_capacity(conn, T - timedelta(days=6), T, T + timedelta(hours=1))
+        new = unavailable_capacity(conn, T - timedelta(days=1), T, T + timedelta(hours=1))
+        moved = unavailable_capacity(conn, T, T + timedelta(days=7), T + timedelta(days=7, hours=1))
+    assert old[0][1] == 1600
+    assert new[0][1] == 0
+    assert moved[0][1] == 1600
+
+
+@needs_db
+def test_overlapping_messages_for_one_unit_do_not_add_up(db):
+    # A planned and a forced outage of the same unit: 1600 MW is missing, not 3200.
+    _store(db, outage_doc(mrid="planned"), T - timedelta(days=9))
+    _store(db, outage_doc(mrid="forced", available=800), T - timedelta(days=2))
+    with db.connect() as conn:
+        rows = unavailable_capacity(conn, T, T, T + timedelta(hours=5))
+    assert [v for _, v in rows] == [1600, 1600, 1600, 1600, 0]
+
+
+@needs_db
 def test_collector_fetches_outages_hourly(db, tmp_path):
     from spotforecast.archive import raw_store
     from spotforecast.collect.collector import Collector, CollectorSettings

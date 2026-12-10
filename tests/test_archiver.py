@@ -95,6 +95,31 @@ def test_error_clears_after_success(tmp_path):
     assert status["last_error"] == {}
 
 
+def test_empty_response_is_not_success(tmp_path):
+    def handler(request):
+        if "/246/" in request.url.path:
+            return httpx.Response(200, json={"data": [], "pagination": {"nextPage": None}})
+        return _ok(request)
+
+    settings = _settings(tmp_path, datasets=(245, 246))
+    with _client(_ok) as client:
+        first = archiver.run_cycle(settings, client, NOW)
+    assert first["coverage_until"] == {"245": "2026-12-10T10:15:00.000Z", "246": "2026-12-10T10:15:00.000Z"}
+    later = NOW + timedelta(minutes=15)
+    with _client(handler) as client:
+        status = archiver.run_cycle(settings, client, later)
+    assert status["last_cycle_ok"] == 1
+    assert status["last_cycle_empty"] == 1
+    assert status["last_success"]["246"] == NOW.isoformat()  # not refreshed by the empty answer
+    assert status["last_error"]["246"]["error"] == "no rows"
+    assert list(tmp_path.glob("fingrid/246/*/*.json.gz"))  # raw answer still archived
+
+    all_empty = lambda r: httpx.Response(200, json={"data": [], "pagination": {"nextPage": None}})  # noqa: E731
+    with _client(all_empty) as client:
+        status = archiver.run_cycle(settings, client, later + timedelta(minutes=15))
+    assert not archiver.is_healthy(status, later + timedelta(minutes=15), 15)[0]
+
+
 def test_prune_respects_retention(tmp_path):
     for day in ("2026-08-01", "2026-12-01"):
         (tmp_path / "fingrid" / "245" / day).mkdir(parents=True)

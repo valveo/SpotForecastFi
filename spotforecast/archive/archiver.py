@@ -31,24 +31,35 @@ def run_cycle(settings: ArchiverSettings, client: FingridClient, now: datetime) 
     status = raw_store.read_status(settings.archive_dir)
     last_success = status.get("last_success", {})
     last_error = status.get("last_error", {})
-    ok = 0
+    coverage = status.get("coverage_until", {})
+    ok = empty = 0
     for dataset_id in settings.datasets:
         key = str(dataset_id)
         try:
             pages = client.dataset_data(dataset_id, start, end)
             for number, page in enumerate(pages, start=1):
                 raw_store.write_page(settings.archive_dir, page, number, now)
-            rows = sum(len(p.json().get("data") or []) for p in pages)
+            data = [row for p in pages for row in (p.json().get("data") or [])]
         except (FingridError, ValueError, OSError) as exc:
             log.error("dataset %s failed: %s", dataset_id, exc)
             last_error[key] = {"at": now.isoformat(), "error": str(exc)}
             continue
+        # The raw pages are kept either way, but an empty answer is not fresh data:
+        # it must not refresh last_success or keep the health check green.
+        if not data:
+            empty += 1
+            log.warning("dataset %s returned no rows for %s..%s", dataset_id, start, end)
+            last_error[key] = {"at": now.isoformat(), "error": "no rows"}
+            continue
         ok += 1
         last_success[key] = now.isoformat()
         last_error.pop(key, None)
-        log.info("dataset %s: %d rows, %d page(s)", dataset_id, rows, len(pages))
-        if rows == 0:
-            log.warning("dataset %s returned no rows for %s..%s", dataset_id, start, end)
+        ends = [r["endTime"] for r in data if isinstance(r, dict) and r.get("endTime")]
+        if ends:
+            coverage[key] = max(ends)
+        log.info(
+            "dataset %s: %d rows, %d page(s), until %s", dataset_id, len(data), len(pages), coverage.get(key)
+        )
 
     removed = raw_store.prune(settings.archive_dir, settings.retention_days, now.date())
     if removed:
@@ -56,10 +67,13 @@ def run_cycle(settings: ArchiverSettings, client: FingridClient, now: datetime) 
     status = {
         "last_cycle_at": now.isoformat(),
         "last_cycle_ok": ok,
+        "last_cycle_empty": empty,
         "last_cycle_failed": len(settings.datasets) - ok,
         "interval_minutes": settings.interval_minutes,
         "last_success": last_success,
         "last_error": last_error,
+        # Latest endTime per dataset: how far ahead the archived forecast reaches.
+        "coverage_until": coverage,
     }
     raw_store.write_status(settings.archive_dir, status)
     return status
@@ -105,5 +119,5 @@ def is_healthy(settings_dir_status: dict, now: datetime, interval_minutes: int) 
     if age > timedelta(minutes=2 * interval_minutes + 5):
         return False, f"last cycle {age} ago"
     if settings_dir_status.get("last_cycle_ok", 0) == 0:
-        return False, "every dataset failed in the last cycle"
+        return False, "every dataset failed or was empty in the last cycle"
     return True, "ok"

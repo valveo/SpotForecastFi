@@ -15,7 +15,7 @@ import holidays
 import numpy as np
 import pandas as pd
 
-from spotforecast.models.baselines import WEEK, known_prices
+from spotforecast.models.baselines import known_prices, weeks_back
 from spotforecast.timeutil import HELSINKI, day_hours, last_known_day
 
 FEATURE_SCHEMA = "weather-v1"
@@ -131,12 +131,11 @@ def _price_block(data: FeatureData, decision: pd.Timestamp, hours: pd.DatetimeIn
     cols: dict[str, object] = {}
     lw, med = [], []
     for t in hours:
-        v = fi.get(t - WEEK)
-        if v is None or pd.isna(v):
-            v = fi.get(t - 2 * WEEK)
+        v = weeks_back(fi, t, 1)
+        if v is None:
+            v = weeks_back(fi, t, 2)
         lw.append(np.nan if v is None else v)
-        vals = [fi.get(t - k * WEEK) for k in range(1, 5)]
-        vals = [x for x in vals if x is not None and pd.notna(x)]
+        vals = [x for x in (weeks_back(fi, t, k) for k in range(1, 5)) if x is not None]
         med.append(float(np.median(vals)) if len(vals) == 4 else np.nan)
     cols["fi_same_hour_last_week"] = lw
     cols["fi_median_4w"] = med
