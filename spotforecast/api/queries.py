@@ -10,7 +10,7 @@ from sqlalchemy import Connection, text
 def confirmed_prices(conn: Connection, area: str, start: datetime, end: datetime) -> list[dict]:
     rows = conn.execute(
         text(
-            "SELECT valid_from, valid_to, price_eur_mwh, source FROM market_prices "
+            "SELECT valid_from, valid_to, price_eur_mwh, source FROM best_market_prices "
             "WHERE area = :area AND valid_from >= :start AND valid_from < :end ORDER BY valid_from"
         ),
         {"area": area, "start": start, "end": end},

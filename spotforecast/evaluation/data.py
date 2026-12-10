@@ -7,14 +7,18 @@ from sqlalchemy import Engine, text
 
 
 def load_prices(
-    engine: Engine, area: str = "FI", source: str = "entsoe", since: pd.Timestamp | None = None
+    engine: Engine, area: str = "FI", source: str | None = None, since: pd.Timestamp | None = None
 ) -> pd.DataFrame:
-    """Confirmed prices of an area at their original resolution (all, or from `since`)."""
+    """Confirmed prices of an area at their original resolution (all, or from `since`).
+
+    Without `source`, each day comes from the best source that has it (ENTSO-E, then Elering).
+    """
+    table = "best_market_prices" if source is None else "market_prices"
     with engine.connect() as conn:
         frame = pd.read_sql(
             text(
-                "SELECT valid_from, valid_to, price_eur_mwh AS price FROM market_prices "
-                "WHERE area = :area AND source = :source "
+                f"SELECT valid_from, valid_to, price_eur_mwh AS price FROM {table} "  # noqa: S608
+                "WHERE area = :area AND (CAST(:source AS text) IS NULL OR source = :source) "
                 "AND (CAST(:since AS timestamptz) IS NULL OR valid_from >= :since) ORDER BY valid_from"
             ),
             conn,

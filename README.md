@@ -17,7 +17,7 @@ releases come next.
 | `archiver` | Raw archive of Fingrid forecasts (does not need the database) |
 | `db` | PostgreSQL, internal network only, no published port |
 | `migrate` | Applies database migrations on startup, then exits |
-| `collector` | Every 15 min: imports archived forecasts, fetches actual wind, consumption and production from Fingrid and day-ahead prices (FI, SE1, SE3, EE) and generation unit outages (hourly) from ENTSO-E, and the newest ECMWF IFS weather run from Open-Meteo |
+| `collector` | Every 15 min: imports archived forecasts, fetches actual wind, consumption and production from Fingrid and day-ahead prices (FI, SE1, SE3, EE) and generation unit outages (hourly) from ENTSO-E, FI and EE prices also from Elering (fallback), and the newest ECMWF IFS weather run from Open-Meteo |
 | `forecaster` | At :07 every hour: forecasts the hours after the last confirmed price, up to 72 h ahead |
 | `api` | REST API, web page and Home Assistant sensor, on `127.0.0.1:8000` by default |
 
@@ -105,7 +105,14 @@ revision of every message with its creation time, so a backtest sees only the ou
 information that had been published by the decision time.
 
 Prices are stored without tax in EUR/MWh at their original resolution (60 min before
-1 Oct 2025, 15 min after). Realised Fingrid values are hourly before 13 Jun 2023.
+1 Oct 2025, 15 min after).
+
+FI and EE prices are also fetched from Elering's open API (no key needed), so prices and
+their history work before you have an ENTSO-E token. Both sources are stored; for each
+area and day the API, backtests and training use ENTSO-E when it has that day and Elering
+otherwise. SE1 and SE3 come only from ENTSO-E: a model trained without them sees those
+features as missing, so train it again once ENTSO-E history is in. `ELERING_ENABLED=false`
+turns Elering off. Realised Fingrid values are hourly before 13 Jun 2023.
 
 ### Backtest
 
@@ -277,6 +284,9 @@ data with its own credentials, and the operator is responsible for each source's
   non-commercial use only, see https://open-meteo.com/en/terms).
 - ENTSO-E Transparency Platform: https://transparency.entsoe.eu/ (see its terms and
   conditions; attribute "ENTSO-E Transparency Platform").
+- Elering open data: https://dashboard.elering.ee/ (Nord Pool day-ahead prices published
+  by Elering; no licence is stated, so use it for your own installation only and do not
+  redistribute the data).
 
 ## License
 
