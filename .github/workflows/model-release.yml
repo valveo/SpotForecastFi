@@ -1,0 +1,46 @@
+# Signs prebuilt model archives attached to a GitHub Release.
+#
+# Maintainer: train, `python -m spotforecast package-model <dir>`, create a release
+# and attach the spotforecast-model-*.tar.gz file. This workflow checks each archive,
+# signs it keylessly with Sigstore (GitHub OIDC; no keys to keep) and attaches
+# <archive>.sigstore.json. The model updater only installs archives whose bundle was
+# made by this workflow file, in this repository, for that release's tag.
+name: Model release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write  # upload the bundle to the release
+  id-token: write  # Sigstore keyless signing
+
+jobs:
+  sign:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked --no-dev
+
+      - name: Sign model archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir dist
+          gh release download "$TAG" --repo "$REPO" --pattern 'spotforecast-model-*.tar.gz' --dir dist || true
+          shopt -s nullglob
+          files=(dist/*.tar.gz)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "no model archives in this release"
+            exit 0
+          fi
+          for f in "${files[@]}"; do
+            uv run python -m spotforecast verify-model "$f"
+            uv run sigstore sign --bundle "$f.sigstore.json" "$f"
+            # The same check the updater makes.
+            uv run python -m spotforecast verify-model "$f" --bundle "$f.sigstore.json" --repo "$REPO" --tag "$TAG"
+            gh release upload "$TAG" "$f.sigstore.json" --repo "$REPO" --clobber
+          done

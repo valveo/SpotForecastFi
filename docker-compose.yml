@@ -104,6 +104,7 @@ services:
       <<: [*log-env, *db-env, *weather-env]
       FINGRID_API_KEY: ${FINGRID_API_KEY:-}
       ENTSOE_API_TOKEN: ${ENTSOE_API_TOKEN:-}
+      ELERING_ENABLED: ${ELERING_ENABLED:-}
       OPEN_METEO_API_KEY: ${OPEN_METEO_API_KEY:-}
       OPEN_METEO_BASE_URL: ${OPEN_METEO_BASE_URL:-}
       PRICE_AREAS: ${PRICE_AREAS:-}
@@ -127,6 +128,27 @@ services:
       timeout: 10s
       start_period: 5m
       retries: 2
+
+  # Installs signed prebuilt models from GitHub Releases into the models volume
+  # (at start, then daily). The forecaster itself has no internet access.
+  model-updater:
+    <<: *app
+    command: ["update-models"]
+    networks: [external]
+    environment:
+      <<: *log-env
+      MODELS_DIR: /data/models
+      MODEL_UPDATES: ${MODEL_UPDATES:-}
+      MODEL_REPO: ${MODEL_REPO:-}
+      MODEL_PIN: ${MODEL_PIN:-}
+      MODEL_KEEP: ${MODEL_KEEP:-}
+      MODEL_CHECK_HOURS: ${MODEL_CHECK_HOURS:-}
+      # Sigstore keeps its trust root cache here (the root filesystem is read-only).
+      XDG_CACHE_HOME: /tmp/cache
+      XDG_DATA_HOME: /tmp/data
+    volumes:
+      - models:/data/models
+    restart: unless-stopped
 
   forecaster:
     <<: *app

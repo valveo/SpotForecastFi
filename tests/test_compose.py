@@ -21,6 +21,7 @@ ALLOWED = {
     "migrate": {"pg-owner-secret", "api-readonly-secret"},
     "archiver": {"fingrid-secret"},
     "collector": {"pg-owner-secret", "fingrid-secret", "entsoe-secret"},
+    "model-updater": set(),  # no secrets: only public GitHub Releases
     "forecaster": {"pg-owner-secret"},
     "api": {"api-readonly-secret", "admin-secret"},
     "trainer": {"pg-owner-secret"},

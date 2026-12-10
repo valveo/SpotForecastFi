@@ -9,8 +9,8 @@ Project plan: [PLAN.md](PLAN.md).
 
 Data collection (phases 0 to 2), backtesting and baselines (phase 3), the WeatherModel
 and the forecast service with its API, web page and Home Assistant sensor (phase 4) are
-in place, including the total price from your own price profile. Signed prebuilt model
-releases come next.
+in place, including the total price from your own price profile and signed prebuilt
+model releases (phase 5).
 
 | Service | Role |
 |---|---|
@@ -18,6 +18,7 @@ releases come next.
 | `db` | PostgreSQL, internal network only, no published port |
 | `migrate` | Applies database migrations on startup, then exits |
 | `collector` | Every 15 min: imports archived forecasts, fetches actual wind, consumption and production from Fingrid and day-ahead prices (FI, SE1, SE3, EE) and generation unit outages (hourly) from ENTSO-E, FI and EE prices also from Elering (fallback), and the newest ECMWF IFS weather run from Open-Meteo |
+| `model-updater` | At start and daily: installs signed prebuilt models from GitHub Releases into the `models` volume |
 | `forecaster` | At :07 every hour: forecasts the hours after the last confirmed price, up to 72 h ahead |
 | `api` | REST API, web page and Home Assistant sensor, on `127.0.0.1:8000` by default |
 
@@ -148,10 +149,42 @@ The last 90 days are the locked test, the 60 days before them the validation per
 format plus a JSON manifest with the feature list and a SHA-256 checksum; loading
 refuses a changed file or a different feature schema.
 
+### Prebuilt models (signed releases)
+
+A new installation does not need its own history to forecast: `model-updater` fetches the
+newest compatible model from this repository's GitHub Releases and the forecaster uses it
+from its next run. Each release archive (`spotforecast-model-<schema>-<cutoff>-<sha>.tar.gz`,
+LightGBM's text model plus `manifest.json` with the training cutoff, metrics and
+checksum; no pickle) comes with a Sigstore bundle made by the
+[model-release workflow](.github/workflows/model-release.yml) when the release is
+published. Before a model is used the updater checks that the bundle was signed by that
+workflow file, in this repository, for that release's tag (keyless signing with GitHub
+OIDC, so there is no key to leak), unpacks only the two expected files, checks the
+SHA-256 and feature schema by loading the model, and only then moves it into place with
+one rename. A refused or failed download leaves the installed models untouched; the three
+newest are kept, and a model that no longer loads is skipped in favour of the previous
+one.
+
+Settings: `MODEL_UPDATES=false` turns fetching off, `MODEL_PIN=<asset name>` installs one
+release only, `MODEL_REPO` points at a fork. Your own model from the trainer is used when
+no release model loads, or when `MODEL_DIR` pins it.
+
+Check an archive by hand:
+
+```sh
+docker compose run --rm --no-deps -v "$PWD":/work:ro model-updater verify-model \
+  /work/<archive> --bundle /work/<archive>.sigstore.json --tag <release tag>
+```
+
+Maintainers publish a model with `python -m spotforecast package-model <model dir>` and
+attach the archive to a new release; the workflow signs it. Prefer a model trained on
+ENTSO-E prices for a public release: `manifest.json` lists the price sources it was
+trained on, and `package-model` warns about any other source.
+
 ### Forecast, API and web page
 
-The `forecaster` uses the newest model directory under the `models` volume (or the one
-named by `MODEL_DIR`). Without a model, or when weather data is missing, it falls back to
+The `forecaster` uses the newest signed release model that loads, then your own local
+models, or the one directory named by `MODEL_DIR`. Without a model, or when weather data is missing, it falls back to
 the four-week median baseline and marks those hours `degraded`, so the API always has
 something to show. Open `http://127.0.0.1:8000/` for the chart; the API docs are at `/docs`.
 
