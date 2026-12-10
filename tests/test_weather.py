@@ -1,0 +1,155 @@
+import json
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+from sqlalchemy import text
+
+from spotforecast.collect.collector import Collector, CollectorSettings
+from spotforecast.collectors.openmeteo import (
+    Location,
+    OpenMeteoClient,
+    OpenMeteoError,
+    RunNotAvailableError,
+    latest_available_run,
+    parse_locations,
+    parse_response,
+    run_times,
+)
+from tests.conftest import needs_db
+
+LOCS = (Location("helsinki", 60.17, 24.94), Location("oulu", 65.01, 25.47))
+VARS = ("temperature_2m", "shortwave_radiation")
+
+
+def location_payload(temp):
+    return {
+        "latitude": 60.2,
+        "longitude": 24.9,
+        "utc_offset_seconds": 0,
+        "hourly_units": {"time": "iso8601", "temperature_2m": "°C", "shortwave_radiation": "W/m²"},
+        "hourly": {
+            "time": ["2026-12-10T00:00", "2026-12-10T01:00"],
+            "temperature_2m": [temp, None],
+            "shortwave_radiation": [0.0, 12.5],
+        },
+    }
+
+
+def handler_for(seen=None, status=200):
+    def handler(request):
+        if seen is not None:
+            seen.append(request)
+        if status != 200:
+            return httpx.Response(status, json={"error": True, "reason": "Run not available"})
+        return httpx.Response(200, json=[location_payload(-5.0), location_payload(-12.0)])
+
+    return handler
+
+
+def test_parse_response_shifts_preceding_hour_variables():
+    values = parse_response([location_payload(-5.0), location_payload(-12.0)], LOCS, VARS)
+    temp = [v for v in values if v.variable == "temperature_2m" and v.location == "helsinki"]
+    rad = [v for v in values if v.variable == "shortwave_radiation" and v.location == "helsinki"]
+    assert temp[0].valid_from == datetime(2026, 12, 10, 0, tzinfo=UTC)
+    assert temp[1].value is None
+    # Radiation at 01:00 is the mean over 00:00-01:00.
+    assert rad[1].valid_from == datetime(2026, 12, 10, 0, tzinfo=UTC)
+    assert rad[1].valid_to == datetime(2026, 12, 10, 1, tzinfo=UTC)
+    assert {v.location for v in values} == {"helsinki", "oulu"}
+
+
+def test_parse_response_rejects_wrong_shape():
+    with pytest.raises(OpenMeteoError):
+        parse_response([location_payload(1.0)], LOCS, VARS)
+    bad = location_payload(1.0) | {"utc_offset_seconds": 7200}
+    with pytest.raises(OpenMeteoError):
+        parse_response([bad, bad], LOCS, VARS)
+    with pytest.raises(OpenMeteoError):
+        parse_response([location_payload(1.0)] * 2, LOCS, ("wind_speed_100m",))
+
+
+def test_run_selection():
+    now = datetime(2026, 12, 10, 11, 30, tzinfo=UTC)
+    assert latest_available_run(now, timedelta(hours=6)) == datetime(2026, 12, 10, 0, tzinfo=UTC)
+    assert latest_available_run(now, timedelta(hours=4)) == datetime(2026, 12, 10, 6, tzinfo=UTC)
+    runs = run_times(datetime(2026, 12, 9, 22, tzinfo=UTC), datetime(2026, 12, 11, 1, tzinfo=UTC), (0, 12))
+    assert [r.isoformat() for r in runs] == [
+        "2026-12-10T00:00:00+00:00",
+        "2026-12-10T12:00:00+00:00",
+        "2026-12-11T00:00:00+00:00",
+    ]
+
+
+def test_parse_locations():
+    assert parse_locations("A:60.1:24.9, b:65:25") == (Location("a", 60.1, 24.9), Location("b", 65.0, 25.0))
+    with pytest.raises(ValueError):
+        parse_locations("broken")
+
+
+def test_client_query_and_missing_run():
+    seen = []
+    client = OpenMeteoClient(transport=httpx.MockTransport(handler_for(seen)), sleep=lambda s: None)
+    resp = client.run(datetime(2026, 12, 10, tzinfo=UTC), LOCS, VARS)
+    q = seen[0].url.params
+    assert q["run"] == "2026-12-10T00:00"
+    assert q["models"] == "ecmwf_ifs"
+    assert q["latitude"] == "60.1700,65.0100"
+    assert q["timezone"] == "GMT"
+    assert len(resp.values) == 8
+
+    client = OpenMeteoClient(transport=httpx.MockTransport(handler_for(status=400)), sleep=lambda s: None)
+    with pytest.raises(RunNotAvailableError, match="Run not available"):
+        client.run(datetime(2026, 12, 10, tzinfo=UTC), LOCS, VARS)
+
+
+def _collector(db, tmp_path, transport):
+    settings = CollectorSettings(
+        fingrid_api_key=None,
+        entsoe_token=None,
+        archive_dir=tmp_path / "archive",
+        raw_dir=tmp_path / "raw",
+        weather_locations=LOCS,
+        weather_variables=VARS,
+    )
+    return Collector(settings, db, None, None, OpenMeteoClient(transport=transport, sleep=lambda s: None))
+
+
+@needs_db
+def test_live_run_uses_fetch_time_and_is_fetched_once(db, tmp_path):
+    seen = []
+    collector = _collector(db, tmp_path, httpx.MockTransport(handler_for(seen)))
+    now = datetime(2026, 12, 10, 11, 30, tzinfo=UTC)
+    assert collector.fetch_latest_weather(now) == 8
+    assert collector.fetch_latest_weather(now) == 0
+    assert len(seen) == 1
+    with db.connect() as conn:
+        row = conn.execute(
+            text("SELECT source, dataset, issued_at, availability_basis FROM source_runs")
+        ).one()
+    assert row.source == "open-meteo:ecmwf_ifs"
+    assert row.issued_at == datetime(2026, 12, 10, 0, tzinfo=UTC)
+    assert row.availability_basis == "retrieved"
+
+
+@needs_db
+def test_backfill_uses_run_plus_delay_and_skips_missing_runs(db, tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.params["run"])
+        if request.url.params["run"].endswith("12:00"):
+            return httpx.Response(400, content=json.dumps({"error": True, "reason": "not archived"}))
+        return handler_for()(request)
+
+    collector = _collector(db, tmp_path, httpx.MockTransport(handler))
+    collector.backfill(datetime(2026, 12, 10).date(), datetime(2026, 12, 11).date(), {"weather"})
+    with db.connect() as conn:
+        rows = conn.execute(
+            text("SELECT issued_at, available_at, availability_basis FROM source_runs ORDER BY issued_at")
+        ).all()
+    # Finnish day 10.12 = 09.12 22:00 UTC .. 10.12 22:00 UTC: runs 10.12 00 and 12 UTC.
+    assert calls == ["2026-12-10T00:00", "2026-12-10T12:00"]
+    assert len(rows) == 1
+    assert rows[0].available_at - rows[0].issued_at == timedelta(hours=6)
+    assert rows[0].availability_basis == "model_run_plus_delay"

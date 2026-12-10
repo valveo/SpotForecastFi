@@ -54,6 +54,7 @@ def cmd_healthcheck(_: argparse.Namespace) -> int:
 def _collector():
     from spotforecast.collect.collector import Collector, CollectorSettings
     from spotforecast.collectors.entsoe import EntsoeClient
+    from spotforecast.collectors.openmeteo import SINGLE_RUNS_URL, OpenMeteoClient
     from spotforecast.db.session import make_engine
 
     settings = CollectorSettings.from_env()
@@ -63,7 +64,11 @@ def _collector():
         logging.warning("FINGRID_API_KEY not set: realised Fingrid values are not collected")
     if entsoe is None:
         logging.warning("ENTSOE_API_TOKEN not set: day-ahead prices are not collected")
-    return Collector(settings, make_engine(), fingrid, entsoe)
+    weather = OpenMeteoClient(
+        os.environ.get("OPEN_METEO_BASE_URL") or SINGLE_RUNS_URL,
+        api_key=os.environ.get("OPEN_METEO_API_KEY") or None,
+    )
+    return Collector(settings, make_engine(), fingrid, entsoe, weather)
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
@@ -88,7 +93,7 @@ def cmd_backfill(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         logging.error("%s", exc)
         return 2
-    what = {args.only} if args.only else {"prices", "observations"}
+    what = {args.only} if args.only else {"prices", "observations", "weather"}
     until = args.until or (datetime.now(UTC).date() + timedelta(days=2))
     collector.backfill(args.since, until, what)
     return 0
@@ -117,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     p_backfill = sub.add_parser("backfill", help="fetch history into the database")
     p_backfill.add_argument("--since", type=date.fromisoformat, required=True, help="first day, YYYY-MM-DD")
     p_backfill.add_argument("--until", type=date.fromisoformat, help="day after the last, default D+2")
-    p_backfill.add_argument("--only", choices=["prices", "observations"])
+    p_backfill.add_argument("--only", choices=["prices", "observations", "weather"])
     p_backfill.set_defaults(func=cmd_backfill)
     p_migrate = sub.add_parser("migrate", help="apply database migrations")
     p_migrate.add_argument("revision", nargs="?", default="head")

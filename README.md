@@ -8,15 +8,15 @@ Project plan: [PLAN.md](PLAN.md).
 ## Status
 
 Data collection works: the forecast archiver (phase 0), the database (phase 1) and the
-collector for Fingrid and ENTSO-E data (phase 2). Open-Meteo weather, the forecast itself,
-the API and the Home Assistant sensor come in later phases.
+collector for Fingrid, ENTSO-E and Open-Meteo data (phase 2). The forecast itself, the
+API and the Home Assistant sensor come in later phases.
 
 | Service | Role |
 |---|---|
 | `archiver` | Raw archive of Fingrid forecasts (does not need the database) |
 | `db` | PostgreSQL, internal network only, no published port |
 | `migrate` | Applies database migrations on startup, then exits |
-| `collector` | Every 15 min: imports archived forecasts, fetches actual wind, consumption and production from Fingrid and day-ahead prices (FI, SE1, SE3, EE) from ENTSO-E |
+| `collector` | Every 15 min: imports archived forecasts, fetches actual wind, consumption and production from Fingrid and day-ahead prices (FI, SE1, SE3, EE) from ENTSO-E and the newest ECMWF IFS weather run from Open-Meteo |
 
 ### Why the archiver first?
 
@@ -76,6 +76,11 @@ docker compose run --rm collector backfill --since 2023-01-01
 docker compose run --rm collector backfill --since 2023-01-01 --only prices
 ```
 
+Weather history comes from Open-Meteo Single Runs (ECMWF IFS from 14 Mar 2024), the 00 and
+12 UTC runs by default. Each run is stored with its initialisation time and, for history,
+an availability time of initialisation + 6 h, so backtests only see runs that were
+published by the decision time. Live runs use their real fetch time instead.
+
 Prices are stored without tax in EUR/MWh at their original resolution (60 min before
 1 Oct 2025, 15 min after). Realised Fingrid values are hourly before 13 Jun 2023.
 
@@ -123,6 +128,8 @@ data with its own credentials, and the operator is responsible for each source's
 
 - Fingrid open data: https://data.fingrid.fi/ (CC BY 4.0, attribution "Fingrid").
   Check the terms before sharing the archive with anyone.
+- Open-Meteo: https://open-meteo.com/ (data CC BY 4.0; the free API is for
+  non-commercial use only, see https://open-meteo.com/en/terms).
 - ENTSO-E Transparency Platform: https://transparency.entsoe.eu/ (see its terms and
   conditions; attribute "ENTSO-E Transparency Platform").
 

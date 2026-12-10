@@ -26,8 +26,21 @@ from spotforecast.archive.archiver import next_run
 from spotforecast.collectors.entsoe import AREAS, EntsoeClient, EntsoeError, format_period
 from spotforecast.collectors.fingrid import FingridClient, FingridError
 from spotforecast.collectors.fingrid_datasets import DATASETS, OBSERVATION_DATASETS
+from spotforecast.collectors.openmeteo import (
+    DEFAULT_LOCATIONS,
+    DEFAULT_MODEL,
+    DEFAULT_VARIABLES,
+    Location,
+    OpenMeteoClient,
+    OpenMeteoError,
+    RunNotAvailableError,
+    latest_available_run,
+    parse_locations,
+    run_times,
+)
 from spotforecast.config import ConfigError, env_int
 from spotforecast.ingest import fingrid as fingrid_ingest
+from spotforecast.ingest import weather as weather_ingest
 from spotforecast.ingest.prices import store_prices
 
 log = logging.getLogger(__name__)
@@ -44,6 +57,12 @@ class CollectorSettings:
     interval_minutes: int = 15
     raw_retention_days: int = 90
     observation_lookback_hours: int = 48
+    weather_enabled: bool = True
+    weather_model: str = DEFAULT_MODEL
+    weather_variables: tuple[str, ...] = DEFAULT_VARIABLES
+    weather_locations: tuple[Location, ...] = DEFAULT_LOCATIONS
+    weather_publish_delay: timedelta = timedelta(hours=6)
+    weather_backfill_run_hours: tuple[int, ...] = (0, 12)
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> CollectorSettings:
@@ -56,8 +75,19 @@ class CollectorSettings:
             raise ConfigError(f"PRICE_AREAS has unknown areas {unknown}; known: {list(AREAS)}")
         fingrid = env.get("FINGRID_API_KEY", "").strip() or None
         entsoe = env.get("ENTSOE_API_TOKEN", "").strip() or None
-        if not fingrid and not entsoe:
-            raise ConfigError("set FINGRID_API_KEY and/or ENTSOE_API_TOKEN in .env")
+        try:
+            locations = (
+                parse_locations(env["WEATHER_LOCATIONS"])
+                if env.get("WEATHER_LOCATIONS", "").strip()
+                else DEFAULT_LOCATIONS
+            )
+        except ValueError as exc:
+            raise ConfigError("WEATHER_LOCATIONS must look like name:lat:lon,name:lat:lon") from exc
+        variables = tuple(
+            v.strip()
+            for v in env.get("WEATHER_VARIABLES", ",".join(DEFAULT_VARIABLES)).split(",")
+            if v.strip()
+        )
         return cls(
             fingrid_api_key=fingrid,
             entsoe_token=entsoe,
@@ -67,6 +97,11 @@ class CollectorSettings:
             interval_minutes=env_int(env, "COLLECT_INTERVAL_MINUTES", 15, minimum=1),
             raw_retention_days=env_int(env, "RAW_RETENTION_DAYS", 90),
             observation_lookback_hours=env_int(env, "OBSERVATION_LOOKBACK_HOURS", 48, minimum=1),
+            weather_enabled=env.get("WEATHER_ENABLED", "true").strip().lower() not in ("0", "false", "no"),
+            weather_model=env.get("WEATHER_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL,
+            weather_variables=variables,
+            weather_locations=locations,
+            weather_publish_delay=timedelta(hours=env_int(env, "WEATHER_PUBLISH_DELAY_HOURS", 6, minimum=1)),
         )
 
 
@@ -95,11 +130,13 @@ class Collector:
         engine: Engine,
         fingrid: FingridClient | None,
         entsoe: EntsoeClient | None,
+        weather: OpenMeteoClient | None = None,
     ) -> None:
         self.settings = settings
         self.engine = engine
         self.fingrid = fingrid
         self.entsoe = entsoe
+        self.weather = weather if settings.weather_enabled else None
 
     def import_archive(self) -> int:
         if not self.settings.archive_dir.exists():
@@ -151,6 +188,38 @@ class Collector:
                 total += store_prices(conn, response)
         return total
 
+    def fetch_weather_run(self, run: datetime, live: bool) -> int:
+        """Fetch one model run unless it is already stored. Returns rows written."""
+        if self.weather is None:
+            return 0
+        s = self.settings
+        with self.engine.connect() as conn:
+            if weather_ingest.has_run(conn, s.weather_model, run):
+                return 0
+        response = self.weather.run(run, s.weather_locations, s.weather_variables, s.weather_model)
+        raw_store.write_raw(
+            s.raw_dir,
+            source="open-meteo",
+            dataset=s.weather_model,
+            stamp_at=response.retrieved_at,
+            retrieved_at=response.retrieved_at,
+            request=response.params,
+            status_code=200,
+            body=response.body,
+        )
+        with self.engine.begin() as conn:
+            return weather_ingest.store_run(conn, response, live=live, publish_delay=s.weather_publish_delay)
+
+    def fetch_latest_weather(self, now: datetime) -> int:
+        """Newest run that should be published; fall back one cycle if it is late."""
+        run = latest_available_run(now, self.settings.weather_publish_delay)
+        for candidate in (run, run - timedelta(hours=6)):
+            try:
+                return self.fetch_weather_run(candidate, live=True)
+            except RunNotAvailableError as exc:
+                log.info("weather run not available yet: %s", exc)
+        return 0
+
     def run_cycle(self, now: datetime) -> None:
         steps: list[tuple[str, Callable[[], int]]] = [
             ("archive import", self.import_archive),
@@ -161,6 +230,7 @@ class Collector:
                 ),
             ),
             ("prices", lambda: self.fetch_prices(*price_window(now))),
+            ("weather", lambda: self.fetch_latest_weather(now)),
         ]
         for name, step in steps:
             try:
@@ -187,6 +257,18 @@ class Collector:
         if "prices" in what:
             for a, b in chunks(start, end, timedelta(days=90)):
                 log.info("prices %s..%s: %d row(s)", a.date(), b.date(), self.fetch_prices(a, b))
+        if "weather" in what and self.weather is not None:
+            for run in run_times(start, end, self.settings.weather_backfill_run_hours):
+                try:
+                    count = self.fetch_weather_run(run, live=False)
+                except RunNotAvailableError as exc:
+                    log.warning("skip: %s", exc)
+                    continue
+                except OpenMeteoError as exc:
+                    log.error("weather run %s failed: %s", run, exc)
+                    continue
+                if count:
+                    log.info("weather run %s: %d value(s)", run.isoformat(), count)
         if "observations" in what:
             # 20 000 rows a page is about 200 days of 15-minute data.
             for a, b in chunks(start, end, timedelta(days=180)):
