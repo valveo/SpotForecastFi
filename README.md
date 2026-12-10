@@ -105,6 +105,24 @@ start error of the cheapest 3-hour block, regret (extra EUR/MWh paid for the 3-h
 the forecast picked versus the best one, computed from 15-minute prices where they exist),
 MAE, bias, RMSE, and the regret of always running at 01:00 for comparison.
 
+### WeatherModel (local training)
+
+The first learned model is a LightGBM median (P50) forecast from weather runs (temperature,
+100 m wind, radiation, cloud cover at 11 points), lagged FI and neighbour prices, nuclear
+outages known at the decision time, and calendar features. Train it from your own data and
+score it on a locked test period against the baselines:
+
+```sh
+docker compose --profile trainer run --rm trainer train --since 2024-04-01 --until 2026-11-30
+docker compose --profile trainer run --rm trainer backtest --since 2026-09-01 --until 2026-11-30 \
+  --models weather:/data/models/<dir> last-week median-4w
+```
+
+The last 90 days are the locked test, the 60 days before them the validation period
+(early stopping and the empirical P10/P90 band). The model is saved as LightGBM's text
+format plus a JSON manifest with the feature list and a SHA-256 checksum; loading
+refuses a changed file or a different feature schema.
+
 ### Backups
 
 Database:

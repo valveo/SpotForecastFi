@@ -66,6 +66,8 @@ jobs:
       - name: Smoke test
         run: |
           docker run --rm spotforecastfi:ci --version
+          # LightGBM must load (needs libgomp in the image).
+          docker run --rm --entrypoint python spotforecastfi:ci -c "import lightgbm; print(lightgbm.__version__)"
           test "$(docker run --rm --entrypoint id spotforecastfi:ci -u)" != "0"
           # No API key: the archiver must refuse to start with a clear error.
           if docker run --rm spotforecastfi:ci archive --once; then exit 1; fi
