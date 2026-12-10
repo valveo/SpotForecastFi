@@ -9,8 +9,8 @@ Project plan: [PLAN.md](PLAN.md).
 
 Data collection (phases 0 to 2), backtesting and baselines (phase 3), the WeatherModel
 and the forecast service with its API, web page and Home Assistant sensor (phase 4) are
-in place. Total-price mode with your own tariff and signed prebuilt model releases come
-next.
+in place, including the total price from your own price profile. Signed prebuilt model
+releases come next.
 
 | Service | Role |
 |---|---|
@@ -141,13 +141,37 @@ something to show. Open `http://127.0.0.1:8000/` for the chart; the API docs are
 | `GET /api/v1/timeline?hours=72` | Confirmed prices followed by forecast hours; `state` is `confirmed`, `forecast`, `stale`, `degraded` or `unavailable` |
 | `GET /api/v1/cheap-periods?hours=3&within=48&count=3` | Cheapest non-overlapping blocks, time-weighted |
 | `GET /api/v1/ha/sensor?hours=3` | Compact payload for Home Assistant |
+| `GET /api/v1/tariff-profile` | Your price profile (current version) |
+| `PUT /api/v1/tariff-profile` | Save a new version; needs `Authorization: Bearer <ADMIN_TOKEN>` |
 
-Prices are c/kWh without VAT, transfer fees or margins. Forecast hours are a guide for
+Add `price_mode=total` to `/prices`, `/forecast`, `/timeline`, `/cheap-periods` or
+`/ha/sensor` to get the total price from your price profile, with a breakdown per period
+(`spot`, `margin`, `transfer`, `electricity_tax`, `vat`, `total_net`, `total_gross`, plus
+`low_gross`/`high_gross` for the forecast range) and the profile version used. The cheapest
+periods are then compared on the total with VAT, priced piece by piece where a period
+crosses a transfer tariff boundary.
+
+Spot prices are c/kWh without VAT, transfer fees or margins. Forecast hours are a guide for
 planning, not a promise: check `state` before acting on one.
 
 The API listens only on the host's loopback address. To reach it from Home Assistant on
 another machine, set `API_BIND` in `.env` to the host's LAN address and keep the port
 closed from the internet: the API has no authentication.
+
+### Price profile (total price)
+
+Open `http://127.0.0.1:8000/settings` and enter, in c/kWh, your contract's retail margin,
+the transfer fee (one price or local-time windows such as night 22:00-07:00 or a winter
+weekday rate), the electricity tax and the VAT rate, and for each fee whether the value
+you entered includes VAT. Nothing is looked up for you, and an empty field is not taken
+as zero: the total price stays unavailable until every field is filled (enter 0 where a
+fee really is zero). Only the variable unit price is covered; monthly and capacity fees
+are not.
+
+Saving needs `ADMIN_TOKEN` from `.env` (empty keeps saving off). Each save is a new
+version: the first one applies to all history, later ones from the moment they are
+saved, so older periods keep the profile that was valid then. Spot prices and forecasts
+are never changed by the profile.
 
 ### Home Assistant
 
@@ -163,6 +187,7 @@ rest:
         value_template: "{{ value_json.state }}"
         unit_of_measurement: "c/kWh"
         json_attributes:
+          - price_mode
           - price_state
           - next_hours
           - cheapest_start
@@ -174,7 +199,9 @@ rest:
         device_class: timestamp
 ```
 
-An automation can then start the water heater at `sensor.spot_cheapest_3_h_start`
+Add `&price_mode=total` to the resource to get the total price with VAT instead (the
+sensor's `state` and `next_hours` prices, and the cheapest period). An automation can
+then start the water heater at `sensor.spot_cheapest_3_h_start`
 (a time trigger on a timestamp sensor). `next_hours` holds up to 48 hours with their
 `state`, so a chart card (for example ApexCharts card with `data_generator` mapping
 `entity.attributes.next_hours` to `[start, price]`) can show confirmed and forecast
@@ -201,7 +228,7 @@ Restore the same way with `tar xzf archive-<date>.tar.gz -C /data`.
 ### Configuration
 
 See [.env.example](.env.example). The main settings are `FINGRID_API_KEY`,
-`POSTGRES_PASSWORD`, `API_BIND`, `API_PORT`, `MODEL_DIR`, `ARCHIVE_DATASETS`, `ARCHIVE_INTERVAL_MINUTES` and
+`POSTGRES_PASSWORD`, `API_BIND`, `API_PORT`, `ADMIN_TOKEN`, `MODEL_DIR`, `ARCHIVE_DATASETS`, `ARCHIVE_INTERVAL_MINUTES` and
 `ARCHIVE_RETENTION_DAYS` (0 keeps everything; keep it at 0 until the data has been
 imported into the database).
 
