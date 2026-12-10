@@ -16,7 +16,7 @@ API and the Home Assistant sensor come in later phases.
 | `archiver` | Raw archive of Fingrid forecasts (does not need the database) |
 | `db` | PostgreSQL, internal network only, no published port |
 | `migrate` | Applies database migrations on startup, then exits |
-| `collector` | Every 15 min: imports archived forecasts, fetches actual wind, consumption and production from Fingrid and day-ahead prices (FI, SE1, SE3, EE) from ENTSO-E and the newest ECMWF IFS weather run from Open-Meteo |
+| `collector` | Every 15 min: imports archived forecasts, fetches actual wind, consumption and production from Fingrid and day-ahead prices (FI, SE1, SE3, EE) and generation unit outages (hourly) from ENTSO-E, and the newest ECMWF IFS weather run from Open-Meteo |
 
 ### Why the archiver first?
 
@@ -74,12 +74,17 @@ idempotent):
 ```sh
 docker compose run --rm collector backfill --since 2023-01-01
 docker compose run --rm collector backfill --since 2023-01-01 --only prices
+docker compose run --rm collector backfill --since 2023-01-01 --only outages
 ```
 
 Weather history comes from Open-Meteo Single Runs (ECMWF IFS from 14 Mar 2024), the 00 and
 12 UTC runs by default. Each run is stored with its initialisation time and, for history,
 an availability time of initialisation + 6 h, so backtests only see runs that were
 published by the decision time. Live runs use their real fetch time instead.
+
+Generation unit outages (for example Olkiluoto and Loviisa nuclear units) keep every
+revision of every message with its creation time, so a backtest sees only the outage
+information that had been published by the decision time.
 
 Prices are stored without tax in EUR/MWh at their original resolution (60 min before
 1 Oct 2025, 15 min after). Realised Fingrid values are hourly before 13 Jun 2023.

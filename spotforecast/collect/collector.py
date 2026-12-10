@@ -24,6 +24,7 @@ from sqlalchemy import Engine
 from spotforecast.archive import raw_store
 from spotforecast.archive.archiver import next_run
 from spotforecast.collectors.entsoe import AREAS, EntsoeClient, EntsoeError, format_period
+from spotforecast.collectors.entsoe_outages import parse_response as parse_outages
 from spotforecast.collectors.fingrid import FingridClient, FingridError
 from spotforecast.collectors.fingrid_datasets import DATASETS, OBSERVATION_DATASETS
 from spotforecast.collectors.openmeteo import (
@@ -41,6 +42,7 @@ from spotforecast.collectors.openmeteo import (
 from spotforecast.config import ConfigError, env_int
 from spotforecast.ingest import fingrid as fingrid_ingest
 from spotforecast.ingest import weather as weather_ingest
+from spotforecast.ingest.outages import store_outages
 from spotforecast.ingest.prices import store_prices
 
 log = logging.getLogger(__name__)
@@ -63,6 +65,9 @@ class CollectorSettings:
     weather_locations: tuple[Location, ...] = DEFAULT_LOCATIONS
     weather_publish_delay: timedelta = timedelta(hours=6)
     weather_backfill_run_hours: tuple[int, ...] = (0, 12)
+    outage_areas: tuple[str, ...] = ("FI",)
+    outage_interval_minutes: int = 60
+    outage_lookahead_days: int = 60
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> CollectorSettings:
@@ -88,6 +93,10 @@ class CollectorSettings:
             for v in env.get("WEATHER_VARIABLES", ",".join(DEFAULT_VARIABLES)).split(",")
             if v.strip()
         )
+        outage_areas = tuple(a.strip().upper() for a in env.get("OUTAGE_AREAS", "FI").split(",") if a.strip())
+        bad = [a for a in outage_areas if a not in AREAS]
+        if bad:
+            raise ConfigError(f"OUTAGE_AREAS has unknown areas {bad}; known: {list(AREAS)}")
         return cls(
             fingrid_api_key=fingrid,
             entsoe_token=entsoe,
@@ -102,6 +111,7 @@ class CollectorSettings:
             weather_variables=variables,
             weather_locations=locations,
             weather_publish_delay=timedelta(hours=env_int(env, "WEATHER_PUBLISH_DELAY_HOURS", 6, minimum=1)),
+            outage_areas=outage_areas,
         )
 
 
@@ -137,6 +147,7 @@ class Collector:
         self.fingrid = fingrid
         self.entsoe = entsoe
         self.weather = weather if settings.weather_enabled else None
+        self._last_outage_fetch: datetime | None = None
 
     def import_archive(self) -> int:
         if not self.settings.archive_dir.exists():
@@ -188,6 +199,50 @@ class Collector:
                 total += store_prices(conn, response)
         return total
 
+    def fetch_outages(self, start: datetime, end: datetime) -> int:
+        """Generation unit unavailability (A80), both active and cancelled messages."""
+        if self.entsoe is None:
+            return 0
+        new = 0
+        for area in self.settings.outage_areas:
+            for doc_status in (None, "A09"):
+                try:
+                    pages = self.entsoe.generation_unavailability(area, start, end, doc_status)
+                except (EntsoeError, ValueError) as exc:
+                    log.error("ENTSO-E outages for %s failed: %s", area, exc)
+                    continue
+                for number, (body, retrieved_at) in enumerate(pages, start=1):
+                    raw_store.write_raw(
+                        self.settings.raw_dir,
+                        source="entsoe",
+                        dataset=f"A80-{area}" + (f"-{doc_status}" if doc_status else ""),
+                        stamp_at=retrieved_at,
+                        retrieved_at=retrieved_at,
+                        request={
+                            "area": area,
+                            "docStatus": doc_status,
+                            "periodStart": format_period(start),
+                            "periodEnd": format_period(end),
+                        },
+                        status_code=200,
+                        body_bytes=body,
+                        page_number=number,
+                    )
+                    with self.engine.begin() as conn:
+                        new += store_outages(conn, area, parse_outages(body), body, retrieved_at)
+        return new
+
+    def fetch_outages_if_due(self, now: datetime) -> int:
+        due = self._last_outage_fetch is None or now - self._last_outage_fetch >= timedelta(
+            minutes=self.settings.outage_interval_minutes
+        )
+        if not due:
+            return 0
+        self._last_outage_fetch = now
+        return self.fetch_outages(
+            now - timedelta(days=1), now + timedelta(days=self.settings.outage_lookahead_days)
+        )
+
     def fetch_weather_run(self, run: datetime, live: bool) -> int:
         """Fetch one model run unless it is already stored. Returns rows written."""
         if self.weather is None:
@@ -231,6 +286,7 @@ class Collector:
             ),
             ("prices", lambda: self.fetch_prices(*price_window(now))),
             ("weather", lambda: self.fetch_latest_weather(now)),
+            ("outages", lambda: self.fetch_outages_if_due(now)),
         ]
         for name, step in steps:
             try:
@@ -274,6 +330,10 @@ class Collector:
                     continue
                 if count:
                     log.info("weather run %s: %d value(s)", run.isoformat(), count)
+        if "outages" in what:
+            # The API allows at most one year per request.
+            for a, b in chunks(start, end, timedelta(days=360)):
+                log.info("outages %s..%s: %d new revision(s)", a.date(), b.date(), self.fetch_outages(a, b))
         if "observations" in what:
             # 20 000 rows a page is about 200 days of 15-minute data.
             for a, b in chunks(start, end, timedelta(days=180)):

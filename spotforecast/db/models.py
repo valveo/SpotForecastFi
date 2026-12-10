@@ -233,3 +233,51 @@ class TariffProfile(Base):
     valid_from: Mapped[datetime] = mapped_column(TS)
     valid_to: Mapped[datetime | None] = mapped_column(TS)
     updated_at: Mapped[datetime] = mapped_column(TS, server_default=func.now())
+
+
+class GenerationOutage(Base):
+    """One revision of an ENTSO-E generation unit unavailability message (A80).
+
+    Every revision is kept. For a decision time t, use the latest revision of
+    each mrid with created_at <= t; a cancelled or withdrawn latest revision
+    means the outage no longer applies.
+    """
+
+    __tablename__ = "generation_outages"
+    __table_args__ = (
+        UniqueConstraint("mrid", "revision", name="uq_generation_outages_revision"),
+        CheckConstraint("status IN ('active','cancelled','withdrawn')", name="status"),
+        Index("ix_generation_outages_area_created", "area", "created_at"),
+        Index("ix_generation_outages_period", "outage_start", "outage_end"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    mrid: Mapped[str] = mapped_column(Text)
+    revision: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(TS)
+    retrieved_at: Mapped[datetime] = mapped_column(TS)
+    status: Mapped[str] = mapped_column(Text)
+    business_type: Mapped[str | None] = mapped_column(Text)
+    area: Mapped[str] = mapped_column(Text)
+    psr_type: Mapped[str | None] = mapped_column(Text)
+    unit_mrid: Mapped[str | None] = mapped_column(Text)
+    unit_name: Mapped[str | None] = mapped_column(Text)
+    nominal_mw: Mapped[float | None] = mapped_column(Double)
+    outage_start: Mapped[datetime] = mapped_column(TS)
+    outage_end: Mapped[datetime] = mapped_column(TS)
+    reason: Mapped[str | None] = mapped_column(Text)
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("source_runs.id"))
+
+
+class GenerationOutagePeriod(Base):
+    """Available capacity during an outage revision, at its own resolution."""
+
+    __tablename__ = "generation_outage_periods"
+    __table_args__ = (_valid_period(),)
+
+    outage_id: Mapped[int] = mapped_column(
+        ForeignKey("generation_outages.id", ondelete="CASCADE"), primary_key=True
+    )
+    valid_from: Mapped[datetime] = mapped_column(TS, primary_key=True)
+    valid_to: Mapped[datetime] = mapped_column(TS)
+    available_mw: Mapped[float] = mapped_column(Double)
