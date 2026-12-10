@@ -49,7 +49,7 @@ You need Docker with Docker Compose and your own API credentials:
 ```sh
 git clone https://github.com/valveo/SpotForecastFi.git
 cd SpotForecastFi
-cp .env.example .env        # set FINGRID_API_KEY, ENTSOE_API_TOKEN and POSTGRES_PASSWORD
+cp .env.example .env        # set FINGRID_API_KEY, ENTSOE_API_TOKEN, POSTGRES_PASSWORD, API_DB_PASSWORD
 docker compose up -d --build
 docker compose logs -f archiver
 ```
@@ -57,9 +57,24 @@ docker compose logs -f archiver
 Check the state:
 
 ```sh
-docker compose ps                       # archiver: healthy
+docker compose ps                       # archiver, collector, api: healthy
 docker compose exec archiver python -m spotforecast healthcheck
+docker compose exec collector python -m spotforecast healthcheck --collector
 ```
+
+The collector writes each source's last success, last error and row count to
+`status.json` in the `raw` volume. Its healthcheck fails when no cycle has run
+recently or every enabled source is stale. A single stale source, for example prices
+while ENTSO-E is down, prints `degraded: stale prices` but keeps the container healthy.
+Sources without a key are `disabled` and never count. `collect --once` and `backfill`
+exit with status 1 if any enabled source or chunk failed, so they can be scripted.
+
+#### Image versions
+
+`docker compose up -d` without `--build` pulls `ghcr.io/valveo/spotforecastfi:latest`,
+the newest release (a `vX.Y.Z` tag). Before the first release, or to follow `main`, set
+`SPOTFORECAST_VERSION=edge` in `.env`. To pin a release, set for example
+`SPOTFORECAST_VERSION=0.1`.
 
 The archive is stored in the named volume `archive`:
 
@@ -235,9 +250,16 @@ Restore the same way with `tar xzf archive-<date>.tar.gz -C /data`.
 ### Configuration
 
 See [.env.example](.env.example). The main settings are `FINGRID_API_KEY`,
-`POSTGRES_PASSWORD`, `API_BIND`, `API_PORT`, `ADMIN_TOKEN`, `MODEL_DIR`, `ARCHIVE_DATASETS`, `ARCHIVE_INTERVAL_MINUTES` and
+`POSTGRES_PASSWORD`, `API_DB_PASSWORD`, `API_BIND`, `API_PORT`, `ADMIN_TOKEN`, `MODEL_DIR`, `ARCHIVE_DATASETS`, `ARCHIVE_INTERVAL_MINUTES` and
 `ARCHIVE_RETENTION_DAYS` (0 keeps everything; keep it at 0 until the data has been
 imported into the database).
+
+Each container gets only the settings and secrets it needs. `docker-compose.yml`
+passes them one by one instead of sharing the whole `.env`. The archiver never sees the
+database password, and the API has no data-source keys. The API logs in as the
+database role `spotforecast_api`, which `migrate` creates or updates from
+`API_DB_PASSWORD`. It can read every table but write only the price profile. Upgrading an existing installation: add `API_DB_PASSWORD` to `.env`,
+then run `docker compose up -d`.
 
 The archiver makes six requests every 15 minutes (576 a day), well under Fingrid's limit
 of 10,000 a day, and waits at least 2.1 s between requests.

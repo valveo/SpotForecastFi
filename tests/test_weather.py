@@ -221,3 +221,24 @@ def test_added_location_or_variable_is_fetched_once(db, tmp_path):
         ("oulu", "shortwave_radiation", 2),
         ("oulu", "temperature_2m", 2),
     ]
+
+
+@needs_db
+def test_backfill_reports_failed_runs(db, tmp_path):
+    def handler(request):
+        if request.url.params["run"].endswith("06:00"):
+            return httpx.Response(500, json={"error": True, "reason": "boom"})
+        if request.url.params["run"].endswith("12:00"):
+            return httpx.Response(400, json={"error": True, "reason": "Run not available"})
+        return handler_for()(request)
+
+    collector = _collector(db, tmp_path, httpx.MockTransport(handler))
+    collector.weather._max_attempts = 1
+    failures = collector.backfill(
+        datetime(2026, 12, 10).date(),
+        datetime(2026, 12, 11).date(),
+        {"weather"},
+        now=datetime(2026, 12, 12, tzinfo=UTC),
+    )
+    # 06 failed (reported); 12 was never archived by the provider (skipped, not a failure).
+    assert len(failures) == 1 and "06:00" in failures[0]

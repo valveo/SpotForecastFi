@@ -8,12 +8,32 @@ x-logging: &logging
     max-size: "10m"
     max-file: "3"
 
+# Each service gets only the settings and secrets it needs (no shared env_file):
+# Compose reads .env for the ${...} values below. An empty value means "use the
+# default". Secrets: FINGRID_API_KEY (archiver, collector), ENTSOE_API_TOKEN
+# (collector), POSTGRES_PASSWORD (schema owner), API_DB_PASSWORD and ADMIN_TOKEN
+# (api, which logs in with a role that can write only the price profile).
+x-log-env: &log-env
+  LOG_LEVEL: ${LOG_LEVEL:-}
+
+x-db-env: &db-env
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+
+x-weather-env: &weather-env
+  WEATHER_ENABLED: ${WEATHER_ENABLED:-}
+  WEATHER_MODEL: ${WEATHER_MODEL:-}
+  WEATHER_VARIABLES: ${WEATHER_VARIABLES:-}
+  WEATHER_LOCATIONS: ${WEATHER_LOCATIONS:-}
+  WEATHER_PUBLISH_DELAY_HOURS: ${WEATHER_PUBLISH_DELAY_HOURS:-}
+
 x-app: &app
+  # latest = the newest release (vX.Y.Z tag). Before the first release, or to
+  # follow main, set SPOTFORECAST_VERSION=edge in .env, or build locally with
+  # docker compose up -d --build. Pin a release with e.g. SPOTFORECAST_VERSION=0.1.
   image: ghcr.io/valveo/spotforecastfi:${SPOTFORECAST_VERSION:-latest}
   build:
     context: .
     dockerfile: docker/Dockerfile
-  env_file: .env
   read_only: true
   tmpfs:
     - /tmp
@@ -43,6 +63,10 @@ services:
   migrate:
     <<: *app
     command: ["migrate"]
+    environment:
+      <<: [*log-env, *db-env]
+      # Also creates or updates the database role the api service logs in with.
+      API_DB_PASSWORD: ${API_DB_PASSWORD:?set API_DB_PASSWORD in .env}
     networks: [internal]
     depends_on:
       db:
@@ -55,7 +79,12 @@ services:
     command: ["archive"]
     networks: [external]
     environment:
+      <<: *log-env
+      FINGRID_API_KEY: ${FINGRID_API_KEY:-}
       ARCHIVE_DIR: /data/archive
+      ARCHIVE_INTERVAL_MINUTES: ${ARCHIVE_INTERVAL_MINUTES:-}
+      ARCHIVE_DATASETS: ${ARCHIVE_DATASETS:-}
+      ARCHIVE_RETENTION_DAYS: ${ARCHIVE_RETENTION_DAYS:-}
     volumes:
       - archive:/data/archive
     restart: unless-stopped
@@ -72,6 +101,15 @@ services:
     # Needs the database (internal) and the data sources (external).
     networks: [internal, external]
     environment:
+      <<: [*log-env, *db-env, *weather-env]
+      FINGRID_API_KEY: ${FINGRID_API_KEY:-}
+      ENTSOE_API_TOKEN: ${ENTSOE_API_TOKEN:-}
+      OPEN_METEO_API_KEY: ${OPEN_METEO_API_KEY:-}
+      OPEN_METEO_BASE_URL: ${OPEN_METEO_BASE_URL:-}
+      PRICE_AREAS: ${PRICE_AREAS:-}
+      OUTAGE_AREAS: ${OUTAGE_AREAS:-}
+      COLLECT_INTERVAL_MINUTES: ${COLLECT_INTERVAL_MINUTES:-}
+      RAW_RETENTION_DAYS: ${RAW_RETENTION_DAYS:-}
       ARCHIVE_DIR: /data/archive
       RAW_DIR: /data/raw
     volumes:
@@ -81,10 +119,21 @@ services:
       migrate:
         condition: service_completed_successfully
     restart: unless-stopped
+    # Fails when no cycle ran recently or every enabled source is stale; a stale
+    # optional source only shows as "degraded" in the output.
+    healthcheck:
+      test: ["CMD", "python", "-m", "spotforecast", "healthcheck", "--collector"]
+      interval: 5m
+      timeout: 10s
+      start_period: 5m
+      retries: 2
 
   forecaster:
     <<: *app
     command: ["forecast"]
+    environment:
+      <<: [*log-env, *db-env, *weather-env]
+      MODEL_DIR: ${MODEL_DIR:-}
     networks: [internal]
     volumes:
       - models:/data/models:ro
@@ -97,6 +146,12 @@ services:
     <<: *app
     command: ["api"]
     environment:
+      <<: *log-env
+      # Own database role, created by migrate: reads everything, writes only
+      # the price profile (tariff_profiles).
+      POSTGRES_USER: spotforecast_api
+      POSTGRES_PASSWORD: ${API_DB_PASSWORD:?set API_DB_PASSWORD in .env}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       API_HOST: 0.0.0.0
       API_PORT: "8000"
     # Published on localhost only. For Home Assistant on another machine set
@@ -120,6 +175,8 @@ services:
     <<: *app
     profiles: [trainer]
     command: ["--help"]
+    environment:
+      <<: [*log-env, *db-env, *weather-env]
     networks: [internal]
     volumes:
       - models:/data/models

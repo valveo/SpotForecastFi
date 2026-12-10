@@ -3,9 +3,11 @@
 Each cycle:
 1. imports new forecast snapshots written by the archiver,
 2. fetches realised Fingrid values (wind, consumption, production),
-3. fetches ENTSO-E day-ahead prices for FI and its neighbours.
+3. fetches ENTSO-E day-ahead prices for FI and its neighbours, and FI/EE prices
+   from Elering as a fallback.
 A failing step is logged and the others still run. Raw responses go to
-RAW_DIR, pruned after RAW_RETENTION_DAYS.
+RAW_DIR, pruned after RAW_RETENTION_DAYS. Each cycle's per-source result and
+freshness is written to RAW_DIR/status.json for the health check.
 """
 
 from __future__ import annotations
@@ -51,6 +53,32 @@ from spotforecast.ingest.prices import store_prices
 log = logging.getLogger(__name__)
 HELSINKI = ZoneInfo("Europe/Helsinki")
 
+# How old a source's last successful fetch may be before it counts as stale.
+MAX_AGE = {
+    "archive import": timedelta(hours=2),
+    "observations": timedelta(hours=2),
+    "prices": timedelta(hours=6),
+    "prices (Elering)": timedelta(hours=6),
+    "weather": timedelta(hours=12),
+    "outages": timedelta(hours=3),
+}
+
+
+class StepError(Exception):
+    """Some requests of a step failed; the others were stored. rows says how many."""
+
+    def __init__(self, errors: list[str], rows: int) -> None:
+        super().__init__("; ".join(errors))
+        self.errors = errors
+        self.rows = rows
+
+
+@dataclass
+class StepResult:
+    status: str  # ok, failed, disabled, skipped
+    rows: int = 0
+    error: str | None = None
+
 
 @dataclass(frozen=True)
 class CollectorSettings:
@@ -78,7 +106,8 @@ class CollectorSettings:
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> CollectorSettings:
-        env = dict(os.environ if env is None else env)
+        # An empty value (e.g. ${VAR:-} in docker-compose.yml) means "not set".
+        env = {k: v for k, v in (os.environ if env is None else env).items() if v.strip()}
         areas = tuple(
             a.strip().upper() for a in env.get("PRICE_AREAS", ",".join(AREAS)).split(",") if a.strip()
         )
@@ -171,28 +200,34 @@ class Collector:
         if self.fingrid is None:
             return 0
         total = 0
+        errors: list[str] = []
         for dataset_id in OBSERVATION_DATASETS:
             dataset = DATASETS[dataset_id]
             try:
                 pages = self.fingrid.dataset_data(dataset_id, start, end)
             except FingridError as exc:
                 log.error("Fingrid dataset %s failed: %s", dataset_id, exc)
+                errors.append(f"dataset {dataset_id}: {exc}")
                 continue
             for number, page in enumerate(pages, start=1):
                 raw_store.write_page(self.settings.raw_dir, page, number, page.retrieved_at)
             with self.engine.begin() as conn:
                 total += fingrid_ingest.store_observations(conn, dataset, pages)
+        if errors:
+            raise StepError(errors, total)
         return total
 
     def fetch_prices(self, start: datetime, end: datetime) -> int:
         if self.entsoe is None:
             return 0
         total = 0
+        errors: list[str] = []
         for area in self.settings.price_areas:
             try:
                 response = self.entsoe.day_ahead_prices(area, start, end)
             except (EntsoeError, ValueError) as exc:
                 log.error("ENTSO-E prices for %s failed: %s", area, exc)
+                errors.append(f"{area}: {exc}")
                 continue
             raw_store.write_raw(
                 self.settings.raw_dir,
@@ -207,6 +242,8 @@ class Collector:
             )
             with self.engine.begin() as conn:
                 total += store_prices(conn, response)
+        if errors:
+            raise StepError(errors, total)
         return total
 
     def fetch_elering_prices(self, start: datetime, end: datetime) -> int:
@@ -219,8 +256,7 @@ class Collector:
         try:
             body, responses = self.elering.day_ahead_prices(start, end, areas)
         except (EleringError, ValueError) as exc:
-            log.error("Elering prices failed: %s", exc)
-            return 0
+            raise StepError([f"Elering: {exc}"], 0) from exc
         retrieved_at = responses[0].retrieved_at
         raw_store.write_raw(
             self.settings.raw_dir,
@@ -243,12 +279,14 @@ class Collector:
         if self.entsoe is None:
             return 0
         new = 0
+        errors: list[str] = []
         for area in self.settings.outage_areas:
             for doc_status in (None, "A09"):
                 try:
                     pages = self.entsoe.generation_unavailability(area, start, end, doc_status)
                 except (EntsoeError, ValueError) as exc:
                     log.error("ENTSO-E outages for %s failed: %s", area, exc)
+                    errors.append(f"{area} {doc_status or 'active'}: {exc}")
                     continue
                 for number, (body, retrieved_at) in enumerate(pages, start=1):
                     raw_store.write_raw(
@@ -269,13 +307,17 @@ class Collector:
                     )
                     with self.engine.begin() as conn:
                         new += store_outages(conn, area, parse_outages(body), body, retrieved_at)
+        if errors:
+            raise StepError(errors, new)
         return new
 
-    def fetch_outages_if_due(self, now: datetime) -> int:
-        due = self._last_outage_fetch is None or now - self._last_outage_fetch >= timedelta(
+    def outages_due(self, now: datetime) -> bool:
+        return self._last_outage_fetch is None or now - self._last_outage_fetch >= timedelta(
             minutes=self.settings.outage_interval_minutes
         )
-        if not due:
+
+    def fetch_outages_if_due(self, now: datetime) -> int:
+        if not self.outages_due(now):
             return 0
         self._last_outage_fetch = now
         return self.fetch_outages(
@@ -323,7 +365,18 @@ class Collector:
                 log.info("weather run not available yet: %s", exc)
         return 0
 
-    def run_cycle(self, now: datetime) -> None:
+    def enabled(self) -> dict[str, bool]:
+        return {
+            "archive import": True,
+            "observations": self.fingrid is not None,
+            "prices": self.entsoe is not None,
+            "prices (Elering)": self.elering is not None,
+            "weather": self.weather is not None,
+            "outages": self.entsoe is not None,
+        }
+
+    def run_cycle(self, now: datetime) -> dict[str, StepResult]:
+        """Run every step once. Returns each step's result and writes the status file."""
         steps: list[tuple[str, Callable[[], int]]] = [
             ("archive import", self.import_archive),
             (
@@ -337,15 +390,57 @@ class Collector:
             ("weather", lambda: self.fetch_latest_weather(now)),
             ("outages", lambda: self.fetch_outages_if_due(now)),
         ]
+        enabled = self.enabled()
+        results: dict[str, StepResult] = {}
         for name, step in steps:
+            if not enabled[name]:
+                results[name] = StepResult("disabled")
+                continue
+            if name == "outages" and not self.outages_due(now):
+                results[name] = StepResult("skipped")
+                continue
             try:
                 count = step()
+                results[name] = StepResult("ok", count)
                 log.info("%s: %d row(s)", name, count)
-            except Exception:
+            except StepError as exc:
+                results[name] = StepResult("failed", exc.rows, str(exc))
+                log.error("%s partly failed (%d row(s) stored): %s", name, exc.rows, exc)
+            except Exception as exc:
+                results[name] = StepResult("failed", 0, f"{exc.__class__.__name__}: {exc}")
                 log.exception("%s failed", name)
         removed = raw_store.prune(self.settings.raw_dir, self.settings.raw_retention_days, now.date())
         if removed:
             log.info("pruned %d raw day folder(s)", removed)
+        self._write_status(now, results)
+        return results
+
+    def _write_status(self, now: datetime, results: dict[str, StepResult]) -> None:
+        try:
+            previous = raw_store.read_status(self.settings.raw_dir).get("sources", {})
+        except (OSError, ValueError):
+            previous = {}
+        sources = {}
+        for name, result in results.items():
+            entry = dict(previous.get(name, {}))
+            entry.update(status=result.status, rows=result.rows, max_age_s=MAX_AGE[name].total_seconds())
+            if result.status == "ok":
+                entry["last_success"] = now.isoformat()
+                entry.pop("last_error", None)
+            elif result.status == "failed":
+                entry["last_error"] = {"at": now.isoformat(), "error": result.error}
+            sources[name] = entry
+        try:
+            raw_store.write_status(
+                self.settings.raw_dir,
+                {
+                    "last_cycle_at": now.isoformat(),
+                    "interval_minutes": self.settings.interval_minutes,
+                    "sources": sources,
+                },
+            )
+        except OSError as exc:
+            log.error("cannot write collector status: %s", exc)
 
     def run_forever(
         self, stop: threading.Event, clock: Callable[[], datetime] = lambda: datetime.now(UTC)
@@ -356,37 +451,92 @@ class Collector:
             wake = next_run(clock(), self.settings.interval_minutes, 300)
             stop.wait(max((wake - clock()).total_seconds(), 1.0))
 
-    def backfill(self, since: date, until: date, what: set[str], now: datetime | None = None) -> None:
-        """Fetch history in chunks. Safe to rerun: every write is idempotent."""
+    def backfill(self, since: date, until: date, what: set[str], now: datetime | None = None) -> list[str]:
+        """Fetch history in chunks. Safe to rerun: every write is idempotent.
+
+        Returns the failures (empty if everything was fetched); a failed chunk
+        does not stop the others.
+        """
         start, end = local_day_start(since), local_day_start(until)
+        failures: list[str] = []
+
+        def run(label: str, fetch: Callable[[], int]) -> None:
+            try:
+                log.info("%s: %d row(s)", label, fetch())
+            except StepError as exc:
+                log.error("%s partly failed (%d row(s) stored): %s", label, exc.rows, exc)
+                failures.append(f"{label}: {exc}")
+            except Exception as exc:
+                log.exception("%s failed", label)
+                failures.append(f"{label}: {exc.__class__.__name__}: {exc}")
+
         if "prices" in what:
+            if self.entsoe is None and self.elering is None:
+                failures.append("prices: ENTSOE_API_TOKEN not set and Elering is off")
             for a, b in chunks(start, end, timedelta(days=90)):
-                log.info("prices %s..%s: %d row(s)", a.date(), b.date(), self.fetch_prices(a, b))
+                run(f"prices {a.date()}..{b.date()}", lambda a=a, b=b: self.fetch_prices(a, b))
             for a, b in chunks(start, end, timedelta(days=360)):
-                count = self.fetch_elering_prices(a, b)
-                log.info("prices (Elering) %s..%s: %d row(s)", a.date(), b.date(), count)
+                run(
+                    f"prices (Elering) {a.date()}..{b.date()}",
+                    lambda a=a, b=b: self.fetch_elering_prices(a, b),
+                )
         if "weather" in what and self.weather is not None:
             # Runs that cannot be published yet are not requested.
             last_run = latest_available_run(now or datetime.now(UTC), self.settings.weather_publish_delay)
             runs = run_times(
                 start, min(end, last_run + timedelta(seconds=1)), self.settings.weather_backfill_run_hours
             )
-            for run in runs:
+            for run_at in runs:
                 try:
-                    count = self.fetch_weather_run(run, live=False)
+                    count = self.fetch_weather_run(run_at, live=False)
                 except RunNotAvailableError as exc:
-                    log.warning("skip: %s", exc)
+                    log.warning("skip: %s", exc)  # not archived by the provider: not our failure
                     continue
                 except OpenMeteoError as exc:
-                    log.error("weather run %s failed: %s", run, exc)
+                    log.error("weather run %s failed: %s", run_at, exc)
+                    failures.append(f"weather run {run_at.isoformat()}: {exc}")
                     continue
                 if count:
-                    log.info("weather run %s: %d value(s)", run.isoformat(), count)
+                    log.info("weather run %s: %d value(s)", run_at.isoformat(), count)
         if "outages" in what:
+            if self.entsoe is None:
+                failures.append("outages: ENTSOE_API_TOKEN not set")
             # The API allows at most one year per request.
             for a, b in chunks(start, end, timedelta(days=360)):
-                log.info("outages %s..%s: %d new revision(s)", a.date(), b.date(), self.fetch_outages(a, b))
+                run(f"outages {a.date()}..{b.date()}", lambda a=a, b=b: self.fetch_outages(a, b))
         if "observations" in what:
+            if self.fingrid is None:
+                failures.append("observations: FINGRID_API_KEY not set")
             # 20 000 rows a page is about 200 days of 15-minute data.
             for a, b in chunks(start, end, timedelta(days=180)):
-                log.info("observations %s..%s: %d row(s)", a.date(), b.date(), self.fetch_observations(a, b))
+                run(f"observations {a.date()}..{b.date()}", lambda a=a, b=b: self.fetch_observations(a, b))
+        return failures
+
+
+def is_healthy(status: dict, now: datetime) -> tuple[bool, str]:
+    """Health of the collector from its status file.
+
+    Unhealthy: no recent cycle, or every enabled source is stale. Degraded (still
+    healthy, so optional sources do not restart the container): some enabled
+    source has not succeeded within its MAX_AGE.
+    """
+    last = status.get("last_cycle_at")
+    if not last:
+        return False, "no collector cycle has completed yet"
+    interval = int(status.get("interval_minutes") or 15)
+    age = now - datetime.fromisoformat(last)
+    if age > timedelta(minutes=2 * interval + 5):
+        return False, f"last cycle {age} ago"
+    enabled = {n: s for n, s in status.get("sources", {}).items() if s.get("status") != "disabled"}
+    stale = []
+    for name, src in sorted(enabled.items()):
+        success = src.get("last_success")
+        default = MAX_AGE.get(name, timedelta(hours=6)).total_seconds()
+        max_age = timedelta(seconds=float(src.get("max_age_s") or default))
+        if not success or now - datetime.fromisoformat(success) > max_age:
+            stale.append(name)
+    if enabled and len(stale) == len(enabled):
+        return False, "every enabled source is stale: " + ", ".join(stale)
+    if stale:
+        return True, "degraded: stale " + ", ".join(stale)
+    return True, "ok"

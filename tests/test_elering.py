@@ -133,3 +133,18 @@ def test_elering_can_be_switched_off(tmp_path):
     assert not settings.elering_enabled
     collector = Collector(settings, None, None, None, None, EleringClient())
     assert collector.fetch_elering_prices(ts("2026-12-10T00:00:00"), ts("2026-12-11T00:00:00")) == 0
+
+
+def test_collector_reports_elering_failure(tmp_path):
+    from spotforecast.collect.collector import StepError
+
+    client = EleringClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(404)), sleep=lambda s: None, max_attempts=1
+    )
+    settings = CollectorSettings(
+        fingrid_api_key=None, entsoe_token=None, archive_dir=tmp_path / "a", raw_dir=tmp_path / "raw"
+    )
+    collector = Collector(settings, None, None, None, None, client)
+    with pytest.raises(StepError, match="Elering"):
+        collector.fetch_elering_prices(ts("2026-12-10T00:00:00"), ts("2026-12-11T00:00:00"))
+    assert collector.enabled()["prices (Elering)"]
