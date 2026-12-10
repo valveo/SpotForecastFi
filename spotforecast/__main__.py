@@ -99,6 +99,34 @@ def cmd_backfill(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_backtest(args: argparse.Namespace) -> int:
+    from functools import partial
+
+    import pandas as pd
+
+    from spotforecast.db.session import make_engine
+    from spotforecast.evaluation.backtest import run_backtest, summarise
+    from spotforecast.evaluation.data import load_prices
+    from spotforecast.models.baselines import BASELINES
+    from spotforecast.timeutil import to_hourly
+
+    raw = load_prices(make_engine(), args.area)
+    if raw.empty:
+        logging.error("no prices for %s in the database; run backfill --only prices first", args.area)
+        return 1
+    hourly = to_hourly(raw)
+    pd.set_option("display.width", 200)
+    for name in args.models:
+        results = run_backtest(partial(BASELINES[name], hourly), hourly, raw, args.since, args.until)
+        print(f"\n== {name} ({args.since}..{args.until}) ==")
+        print(summarise(results).round(3).to_string())
+        if args.csv:
+            results.assign(model=name).to_csv(
+                args.csv, mode="a", index=False, header=not Path(args.csv).exists()
+            )
+    return 0
+
+
 def cmd_migrate(args: argparse.Namespace) -> int:
     from spotforecast.db.session import upgrade
 
@@ -124,6 +152,13 @@ def main(argv: list[str] | None = None) -> int:
     p_backfill.add_argument("--until", type=date.fromisoformat, help="day after the last, default D+2")
     p_backfill.add_argument("--only", choices=["prices", "observations", "weather", "outages"])
     p_backfill.set_defaults(func=cmd_backfill)
+    p_backtest = sub.add_parser("backtest", help="score baseline models on stored prices (phase 3)")
+    p_backtest.add_argument("--since", type=date.fromisoformat, required=True, help="first decision day")
+    p_backtest.add_argument("--until", type=date.fromisoformat, required=True, help="last decision day")
+    p_backtest.add_argument("--area", default="FI")
+    p_backtest.add_argument("--models", nargs="+", default=["last-week", "median-4w"])
+    p_backtest.add_argument("--csv", help="append per-day results to this CSV file")
+    p_backtest.set_defaults(func=cmd_backtest)
     p_migrate = sub.add_parser("migrate", help="apply database migrations")
     p_migrate.add_argument("revision", nargs="?", default="head")
     p_migrate.set_defaults(func=cmd_migrate)
