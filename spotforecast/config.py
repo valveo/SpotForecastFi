@@ -13,7 +13,7 @@ class ConfigError(ValueError):
     """Raised when an environment variable has an invalid value."""
 
 
-def _int(env: dict[str, str], name: str, default: int, minimum: int = 0) -> int:
+def env_int(env: dict[str, str], name: str, default: int, minimum: int = 0) -> int:
     raw = env.get(name, "").strip()
     if not raw:
         return default
@@ -60,9 +60,9 @@ class ArchiverSettings:
             fingrid_api_key=key,
             archive_dir=Path(env.get("ARCHIVE_DIR", "/data/archive")),
             datasets=_datasets(env),
-            interval_minutes=_int(env, "ARCHIVE_INTERVAL_MINUTES", 15, minimum=1),
-            lookback_hours=_int(env, "ARCHIVE_LOOKBACK_HOURS", 2),
-            lookahead_hours=_int(env, "ARCHIVE_LOOKAHEAD_HOURS", 96, minimum=1),
-            retention_days=_int(env, "ARCHIVE_RETENTION_DAYS", 0),
+            interval_minutes=env_int(env, "ARCHIVE_INTERVAL_MINUTES", 15, minimum=1),
+            lookback_hours=env_int(env, "ARCHIVE_LOOKBACK_HOURS", 2),
+            lookahead_hours=env_int(env, "ARCHIVE_LOOKAHEAD_HOURS", 96, minimum=1),
+            retention_days=env_int(env, "ARCHIVE_RETENTION_DAYS", 0),
             fingrid_base_url=env.get("FINGRID_BASE_URL", "https://data.fingrid.fi/api").rstrip("/"),
         )

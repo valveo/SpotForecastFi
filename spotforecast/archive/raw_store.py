@@ -21,7 +21,7 @@ from spotforecast.collectors.fingrid import FingridPage
 ENVELOPE_SCHEMA = "spotforecast.raw/1"
 
 
-def snapshot_path(root: Path, source: str, dataset_id: int, retrieved_at: datetime, page: int) -> Path:
+def snapshot_path(root: Path, source: str, dataset_id: int | str, retrieved_at: datetime, page: int) -> Path:
     ts = retrieved_at.astimezone(UTC)
     day = ts.strftime("%Y-%m-%d")
     stamp = ts.strftime("%Y%m%dT%H%M%SZ")
@@ -29,18 +29,46 @@ def snapshot_path(root: Path, source: str, dataset_id: int, retrieved_at: dateti
 
 
 def write_page(root: Path, page: FingridPage, page_number: int, cycle_at: datetime) -> Path:
+    return write_raw(
+        root,
+        source="fingrid",
+        dataset=page.dataset_id,
+        stamp_at=cycle_at,
+        page_number=page_number,
+        retrieved_at=page.retrieved_at,
+        request={"url": page.url, "params": page.params},
+        status_code=page.status_code,
+        body=page.body,
+        extra={"dataset_id": page.dataset_id, "cycle_at": cycle_at.astimezone(UTC).isoformat()},
+    )
+
+
+def write_raw(
+    root: Path,
+    *,
+    source: str,
+    dataset: int | str,
+    stamp_at: datetime,
+    retrieved_at: datetime,
+    request: dict,
+    status_code: int,
+    body: bytes,
+    page_number: int = 1,
+    extra: dict | None = None,
+) -> Path:
+    """Write one raw response. Never put secrets (tokens, keys) into request."""
     envelope = {
         "schema": ENVELOPE_SCHEMA,
-        "source": "fingrid",
-        "dataset_id": page.dataset_id,
-        "cycle_at": cycle_at.astimezone(UTC).isoformat(),
-        "retrieved_at": page.retrieved_at.astimezone(UTC).isoformat(),
-        "request": {"url": page.url, "params": page.params},
-        "status_code": page.status_code,
-        "body_sha256": hashlib.sha256(page.body).hexdigest(),
-        "body": page.body.decode("utf-8"),
+        "source": source,
+        "dataset": str(dataset),
+        **(extra or {}),
+        "retrieved_at": retrieved_at.astimezone(UTC).isoformat(),
+        "request": request,
+        "status_code": status_code,
+        "body_sha256": hashlib.sha256(body).hexdigest(),
+        "body": body.decode("utf-8"),
     }
-    path = snapshot_path(root, "fingrid", page.dataset_id, cycle_at, page_number)
+    path = snapshot_path(root, source, dataset, stamp_at, page_number)
     _atomic_write_gzip(path, json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
     return path
 

@@ -8,7 +8,7 @@ import os
 import signal
 import sys
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from spotforecast import __version__
@@ -51,6 +51,54 @@ def cmd_healthcheck(_: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _collector():
+    from spotforecast.collect.collector import Collector, CollectorSettings
+    from spotforecast.collectors.entsoe import EntsoeClient
+    from spotforecast.collectors.openmeteo import SINGLE_RUNS_URL, OpenMeteoClient
+    from spotforecast.db.session import make_engine
+
+    settings = CollectorSettings.from_env()
+    fingrid = FingridClient(settings.fingrid_api_key) if settings.fingrid_api_key else None
+    entsoe = EntsoeClient(settings.entsoe_token) if settings.entsoe_token else None
+    if fingrid is None:
+        logging.warning("FINGRID_API_KEY not set: realised Fingrid values are not collected")
+    if entsoe is None:
+        logging.warning("ENTSOE_API_TOKEN not set: day-ahead prices are not collected")
+    weather = OpenMeteoClient(
+        os.environ.get("OPEN_METEO_BASE_URL") or SINGLE_RUNS_URL,
+        api_key=os.environ.get("OPEN_METEO_API_KEY") or None,
+    )
+    return Collector(settings, make_engine(), fingrid, entsoe, weather)
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    try:
+        collector = _collector()
+    except ConfigError as exc:
+        logging.error("%s", exc)
+        return 2
+    if args.once:
+        collector.run_cycle(datetime.now(UTC))
+        return 0
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    collector.run_forever(stop)
+    return 0
+
+
+def cmd_backfill(args: argparse.Namespace) -> int:
+    try:
+        collector = _collector()
+    except ConfigError as exc:
+        logging.error("%s", exc)
+        return 2
+    what = {args.only} if args.only else {"prices", "observations", "weather"}
+    until = args.until or (datetime.now(UTC).date() + timedelta(days=2))
+    collector.backfill(args.since, until, what)
+    return 0
+
+
 def cmd_migrate(args: argparse.Namespace) -> int:
     from spotforecast.db.session import upgrade
 
@@ -68,6 +116,14 @@ def main(argv: list[str] | None = None) -> int:
     p_archive.set_defaults(func=cmd_archive)
     p_health = sub.add_parser("healthcheck", help="exit 0 if the archiver is fresh")
     p_health.set_defaults(func=cmd_healthcheck)
+    p_collect = sub.add_parser("collect", help="collect current data into the database (phase 2)")
+    p_collect.add_argument("--once", action="store_true", help="run one cycle and exit")
+    p_collect.set_defaults(func=cmd_collect)
+    p_backfill = sub.add_parser("backfill", help="fetch history into the database")
+    p_backfill.add_argument("--since", type=date.fromisoformat, required=True, help="first day, YYYY-MM-DD")
+    p_backfill.add_argument("--until", type=date.fromisoformat, help="day after the last, default D+2")
+    p_backfill.add_argument("--only", choices=["prices", "observations", "weather"])
+    p_backfill.set_defaults(func=cmd_backfill)
     p_migrate = sub.add_parser("migrate", help="apply database migrations")
     p_migrate.add_argument("revision", nargs="?", default="head")
     p_migrate.set_defaults(func=cmd_migrate)
