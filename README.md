@@ -7,9 +7,10 @@ Project plan: [PLAN.md](PLAN.md).
 
 ## Status
 
-Data collection works: the forecast archiver (phase 0), the database (phase 1) and the
-collector for Fingrid, ENTSO-E and Open-Meteo data (phase 2). The forecast itself, the
-API and the Home Assistant sensor come in later phases.
+Data collection (phases 0 to 2), backtesting and baselines (phase 3), the WeatherModel
+and the forecast service with its API, web page and Home Assistant sensor (phase 4) are
+in place. Total-price mode with your own tariff and signed prebuilt model releases come
+next.
 
 | Service | Role |
 |---|---|
@@ -17,6 +18,8 @@ API and the Home Assistant sensor come in later phases.
 | `db` | PostgreSQL, internal network only, no published port |
 | `migrate` | Applies database migrations on startup, then exits |
 | `collector` | Every 15 min: imports archived forecasts, fetches actual wind, consumption and production from Fingrid and day-ahead prices (FI, SE1, SE3, EE) and generation unit outages (hourly) from ENTSO-E, and the newest ECMWF IFS weather run from Open-Meteo |
+| `forecaster` | At :07 every hour: forecasts the hours after the last confirmed price, up to 72 h ahead |
+| `api` | REST API, web page and Home Assistant sensor, on `127.0.0.1:8000` by default |
 
 ### Why the archiver first?
 
@@ -123,6 +126,60 @@ The last 90 days are the locked test, the 60 days before them the validation per
 format plus a JSON manifest with the feature list and a SHA-256 checksum; loading
 refuses a changed file or a different feature schema.
 
+### Forecast, API and web page
+
+The `forecaster` uses the newest model directory under the `models` volume (or the one
+named by `MODEL_DIR`). Without a model, or when weather data is missing, it falls back to
+the four-week median baseline and marks those hours `degraded`, so the API always has
+something to show. Open `http://127.0.0.1:8000/` for the chart; the API docs are at `/docs`.
+
+| Endpoint | Content |
+|---|---|
+| `GET /health` | `ok`, or `degraded` when the newest forecast is over 3 h old or no confirmed price covers the current time; active model, data freshness |
+| `GET /api/v1/prices?start=&end=&area=FI` | Confirmed prices, native resolution (15 min since Oct 2025), ISO 8601 with offset, at most 31 days |
+| `GET /api/v1/forecast?hours=72` | Newest forecast per hour, P50 with P10/P90 band |
+| `GET /api/v1/timeline?hours=72` | Confirmed prices followed by forecast hours; `state` is `confirmed`, `forecast`, `stale`, `degraded` or `unavailable` |
+| `GET /api/v1/cheap-periods?hours=3&within=48&count=3` | Cheapest non-overlapping blocks, time-weighted |
+| `GET /api/v1/ha/sensor?hours=3` | Compact payload for Home Assistant |
+
+Prices are c/kWh without VAT, transfer fees or margins. Forecast hours are a guide for
+planning, not a promise: check `state` before acting on one.
+
+The API listens only on the host's loopback address. To reach it from Home Assistant on
+another machine, set `API_BIND` in `.env` to the host's LAN address and keep the port
+closed from the internet: the API has no authentication.
+
+### Home Assistant
+
+A REST sensor (in `configuration.yaml`) that polls every 10 minutes:
+
+```yaml
+rest:
+  - resource: http://spotforecast.lan:8000/api/v1/ha/sensor?hours=3
+    scan_interval: 600
+    sensor:
+      - name: Spot price
+        unique_id: spotforecast_price
+        value_template: "{{ value_json.state }}"
+        unit_of_measurement: "c/kWh"
+        json_attributes:
+          - price_state
+          - next_hours
+          - cheapest_start
+          - cheapest_end
+          - cheapest_mean
+      - name: Spot cheapest 3 h start
+        unique_id: spotforecast_cheapest_start
+        value_template: "{{ value_json.cheapest_start }}"
+        device_class: timestamp
+```
+
+An automation can then start the water heater at `sensor.spot_cheapest_3_h_start`
+(a time trigger on a timestamp sensor). `next_hours` holds up to 48 hours with their
+`state`, so a chart card (for example ApexCharts card with `data_generator` mapping
+`entity.attributes.next_hours` to `[start, price]`) can show confirmed and forecast
+hours apart.
+
 ### Backups
 
 Database:
@@ -144,7 +201,7 @@ Restore the same way with `tar xzf archive-<date>.tar.gz -C /data`.
 ### Configuration
 
 See [.env.example](.env.example). The main settings are `FINGRID_API_KEY`,
-`POSTGRES_PASSWORD`, `ARCHIVE_DATASETS`, `ARCHIVE_INTERVAL_MINUTES` and
+`POSTGRES_PASSWORD`, `API_BIND`, `API_PORT`, `MODEL_DIR`, `ARCHIVE_DATASETS`, `ARCHIVE_INTERVAL_MINUTES` and
 `ARCHIVE_RETENTION_DAYS` (0 keeps everything; keep it at 0 until the data has been
 imported into the database).
 

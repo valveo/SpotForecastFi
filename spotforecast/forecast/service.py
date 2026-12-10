@@ -1,0 +1,229 @@
+"""Hourly forecasting job (PLAN.md 5 and 6).
+
+Forecasts every hour from the end of the confirmed prices up to 72 h ahead.
+Uses the WeatherModel when a valid one is installed; otherwise, or when its
+inputs are missing, falls back to the 4-week median baseline and marks the
+rows degraded. Hours that even the baseline cannot cover are stored as
+unavailable with null prices, never as made-up numbers.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from sqlalchemy import Engine, select, text, update
+from sqlalchemy.dialects.postgresql import insert
+
+from spotforecast.db.models import ModelVersion, PriceForecast
+from spotforecast.evaluation.data import load_feature_data
+from spotforecast.features.weather_model import FeatureData, build_features
+from spotforecast.models.baselines import median_4_weeks, same_hour_last_week
+from spotforecast.models.weather_model import MANIFEST_FILE, ModelError, WeatherModel
+
+log = logging.getLogger(__name__)
+BASELINE_VERSION = "baseline-median-4w"
+HORIZON_HOURS = 72
+
+
+@dataclass(frozen=True)
+class ForecasterSettings:
+    models_dir: Path = Path("/data/models")
+    model_dir: Path | None = None  # pin one model; default: newest valid one in models_dir
+    locations: tuple[str, ...] = ()
+    weather_model: str = "ecmwf_ifs"
+    horizon_hours: int = HORIZON_HOURS
+
+
+def find_model(settings: ForecasterSettings) -> WeatherModel | None:
+    candidates = (
+        [settings.model_dir]
+        if settings.model_dir
+        else sorted((p.parent for p in settings.models_dir.glob(f"*/{MANIFEST_FILE}")), reverse=True)
+    )
+    for directory in candidates:
+        try:
+            model = WeatherModel.load(directory, settings.locations)
+        except (ModelError, OSError, ValueError, KeyError) as exc:
+            log.warning("skip model %s: %s", directory, exc)
+            continue
+        model.manifest["_dir"] = str(directory)
+        return model
+    return None
+
+
+def model_version(model: WeatherModel) -> str:
+    return f"weather-{model.manifest['sha256'][:12]}"
+
+
+def target_hours(
+    confirmed_until: pd.Timestamp | None, now: pd.Timestamp, horizon_hours: int
+) -> pd.DatetimeIndex:
+    now = _utc(now)
+    start = now.floor("h")  # the current hour too, when its price is missing
+    if confirmed_until is not None and _utc(confirmed_until) > start:
+        start = _utc(confirmed_until).ceil("h")
+    end = now.floor("h") + pd.Timedelta(hours=horizon_hours + 1)
+    return pd.date_range(start, end, freq="h", inclusive="left")
+
+
+def _utc(ts: pd.Timestamp) -> pd.Timestamp:
+    """One UTC flavour: database drivers return Etc/UTC, pandas uses UTC."""
+    return ts.tz_convert("UTC").tz_localize(None).tz_localize("UTC")
+
+
+def forecast_frame(
+    data: FeatureData, model: WeatherModel | None, now: pd.Timestamp, hours: pd.DatetimeIndex
+) -> tuple[pd.DataFrame, str]:
+    """p10/p50/p90/status per hour and the version that produced the P50."""
+    fi = data.prices.get("FI", pd.Series(dtype=float))
+    base = median_4_weeks(fi, now, hours).fillna(same_hour_last_week(fi, now, hours))
+    out = pd.DataFrame({"p10": np.nan, "p50": base, "p90": np.nan, "status": "degraded"}, index=hours)
+    version = BASELINE_VERSION
+    if model is not None:
+        feats = build_features(data, now, hours)
+        weather_ok = feats["temp_mean"].notna() & feats["wind100_mean"].notna()
+        if weather_ok.any():
+            pred = model.predict(feats)
+            version = model_version(model)
+            for col in ("p10", "p50", "p90"):
+                out.loc[weather_ok, col] = pred.loc[weather_ok, col]
+            out.loc[weather_ok, "status"] = "ok"
+        else:
+            log.warning("no weather run covers the horizon; using the baseline")
+    out.loc[out["p50"].isna(), "status"] = "unavailable"
+    return out, version
+
+
+def _ensure_version(conn, version: str, model: WeatherModel | None) -> None:
+    if model is not None and version != BASELINE_VERSION:
+        values = {
+            "version": version,
+            "origin": "local" if "release" not in model.manifest else "release",
+            "model_type": model.manifest["model_type"],
+            "training_cutoff": datetime.fromisoformat(model.manifest["training_cutoff"]),
+            "feature_schema": model.manifest["feature_schema"],
+            "artifact_path": model.manifest.get("_dir", ""),
+            "sha256": model.manifest["sha256"],
+            "metrics": model.manifest.get("metrics", {}),
+        }
+    else:
+        values = {
+            "version": version,
+            "origin": "local",
+            "model_type": "baseline",
+            "training_cutoff": datetime(1970, 1, 1, tzinfo=UTC),
+            "feature_schema": "none",
+            "artifact_path": "",
+            "sha256": "",
+            "metrics": {},
+        }
+    conn.execute(insert(ModelVersion).values(**values).on_conflict_do_nothing())
+    active = conn.execute(select(ModelVersion.version).where(ModelVersion.active)).scalar()
+    if active != version:
+        conn.execute(update(ModelVersion).where(ModelVersion.active).values(active=False))
+        conn.execute(update(ModelVersion).where(ModelVersion.version == version).values(active=True))
+        log.info("active model is now %s", version)
+
+
+def run_once(engine: Engine, settings: ForecasterSettings, now: datetime | None = None) -> int:
+    now_ts = _utc(pd.Timestamp(now or datetime.now(UTC)))
+    issued_at = now_ts.floor("h")
+    data = load_feature_data(
+        engine,
+        settings.locations,
+        settings.weather_model,
+        prices_since=now_ts - pd.Timedelta(days=60),
+        weather_since=now_ts - pd.Timedelta(days=3),
+    )
+    with engine.connect() as conn:
+        confirmed_until = conn.execute(
+            text("SELECT max(valid_to) FROM market_prices WHERE area = 'FI'")
+        ).scalar()
+    hours = target_hours(
+        pd.Timestamp(confirmed_until) if confirmed_until else None, now_ts, settings.horizon_hours
+    )
+    if len(hours) == 0:
+        return 0
+    model = find_model(settings)
+    frame, version = forecast_frame(data, model, now_ts, hours)
+    with engine.begin() as conn:
+        _ensure_version(conn, version, model)
+        # Hours the model could not cover are stored under the baseline version.
+        for ver, part in frame.groupby(
+            frame["status"].eq("ok").map({True: version, False: BASELINE_VERSION})
+        ):
+            if ver != version:
+                _ensure_version_row_only(conn, ver)
+            conn.execute(
+                insert(PriceForecast).on_conflict_do_nothing(constraint="uq_price_forecasts_key"),
+                [
+                    {
+                        "model_version": ver,
+                        "issued_at": issued_at.to_pydatetime(),
+                        "valid_from": t.to_pydatetime(),
+                        "valid_to": (t + pd.Timedelta(hours=1)).to_pydatetime(),
+                        "p10": _num(r.p10),
+                        "p50": _num(r.p50),
+                        "p90": _num(r.p90),
+                        "status": r.status,
+                    }
+                    for t, r in part.iterrows()
+                ],
+            )
+    log.info(
+        "forecast issued %s: %d hours, %d ok, %d degraded, %d unavailable (%s)",
+        issued_at.isoformat(),
+        len(frame),
+        (frame["status"] == "ok").sum(),
+        (frame["status"] == "degraded").sum(),
+        (frame["status"] == "unavailable").sum(),
+        version,
+    )
+    return len(frame)
+
+
+def _ensure_version_row_only(conn, version: str) -> None:
+    conn.execute(
+        insert(ModelVersion)
+        .values(
+            version=version,
+            origin="local",
+            model_type="baseline",
+            training_cutoff=datetime(1970, 1, 1, tzinfo=UTC),
+            feature_schema="none",
+            artifact_path="",
+            sha256="",
+        )
+        .on_conflict_do_nothing()
+    )
+
+
+def _num(value) -> float | None:
+    return None if value is None or pd.isna(value) else float(value)
+
+
+def run_forever(
+    engine: Engine,
+    settings: ForecasterSettings,
+    stop: threading.Event,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> None:
+    log.info("forecaster started")
+    while not stop.is_set():
+        try:
+            run_once(engine, settings, clock())
+        except Exception:
+            log.exception("forecast failed; the previous forecast stays available")
+        now = clock()
+        # Run a few minutes after each hour, after the collector's quarter-hour cycle.
+        wake = now.replace(minute=7, second=0, microsecond=0)
+        if wake <= now:
+            wake += timedelta(hours=1)
+        stop.wait(max((wake - clock()).total_seconds(), 1.0))
