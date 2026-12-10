@@ -217,6 +217,47 @@ def cmd_train(args: argparse.Namespace) -> int:
     return 0
 
 
+def _forecaster_settings():
+    from spotforecast.collect.collector import CollectorSettings
+    from spotforecast.forecast.service import ForecasterSettings
+
+    collector = CollectorSettings.from_env()
+    pinned = os.environ.get("MODEL_DIR", "").strip()
+    return ForecasterSettings(
+        models_dir=Path(os.environ.get("MODELS_DIR", "/data/models")),
+        model_dir=Path(pinned) if pinned else None,
+        locations=tuple(loc.name for loc in collector.weather_locations),
+        weather_model=collector.weather_model,
+    )
+
+
+def cmd_forecast(args: argparse.Namespace) -> int:
+    from spotforecast.db.session import make_engine
+    from spotforecast.forecast import service
+
+    try:
+        settings = _forecaster_settings()
+    except ConfigError as exc:
+        logging.error("%s", exc)
+        return 2
+    engine = make_engine()
+    if args.once:
+        service.run_once(engine, settings)
+        return 0
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    service.run_forever(engine, settings, stop)
+    return 0
+
+
+def cmd_api(_: argparse.Namespace) -> int:
+    from spotforecast.api.app import main as api_main
+
+    api_main()
+    return 0
+
+
 def cmd_migrate(args: argparse.Namespace) -> int:
     from spotforecast.db.session import upgrade
 
@@ -258,6 +299,11 @@ def main(argv: list[str] | None = None) -> int:
     p_train.add_argument("--valid-days", type=int, default=60)
     p_train.add_argument("--out", help="model directory, default /data/models/local-<time>")
     p_train.set_defaults(func=cmd_train)
+    p_forecast = sub.add_parser("forecast", help="hourly price forecasts into the database (phase 4)")
+    p_forecast.add_argument("--once", action="store_true", help="forecast once and exit")
+    p_forecast.set_defaults(func=cmd_forecast)
+    p_api = sub.add_parser("api", help="serve the REST API and chart page")
+    p_api.set_defaults(func=cmd_api)
     p_migrate = sub.add_parser("migrate", help="apply database migrations")
     p_migrate.add_argument("revision", nargs="?", default="head")
     p_migrate.set_defaults(func=cmd_migrate)
