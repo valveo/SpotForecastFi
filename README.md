@@ -1,96 +1,111 @@
 # SpotForecastFi
 
-Avoimen lähdekoodin ennuste Suomen (FI) pörssisähkön vuorokausimarkkinahinnalle,
-tarkoitettu ensisijaisesti kulutuksen ohjaukseen (lämminvesi, sähköauto, lämmitys).
-Suunnitelma: [PLAN.md](PLAN.md).
+Open-source forecasts of the day-ahead electricity spot price for the Finnish (FI) bidding
+zone, built mainly for steering consumption (hot water, EV charging, heating): the goal is
+to find the cheap and expensive periods ahead, not to hit every price exactly.
+Project plan: [PLAN.md](PLAN.md).
 
-*Open-source day-ahead electricity price forecast for the Finnish bidding zone. Docs are in Finnish for now.*
+## Status
 
-## Tila
+Phase 0 (forecast archiver) is running, and the phase 1 database (PostgreSQL + Alembic
+schema) starts with the same command. The forecast itself, the API and the Home Assistant
+sensor come in later phases.
 
-Vaihe 0 (ennustearkistoija) on käytössä. Ennuste, API ja Home Assistant -sensori tulevat
-seuraavissa vaiheissa.
-
-### Miksi arkistoija ensin?
-
-Fingridin rajapinta antaa ennusteista vain viimeisimmän version. Rehellinen backtest
-tarvitsee sen version, joka oli saatavilla päätöshetkellä, joten arkistoija tallentaa
-tuuli-, aurinko- ja kulutusennusteet 15 minuutin välein raakana levylle. Mitä
-aikaisemmin se käynnistetään, sitä nopeammin Fingridin ennusteita voi käyttää mallissa.
-
-| Dataset | Sisältö |
+| Service | Role |
 |---|---|
-| 245 | Tuulivoimaennuste 72 h, päivittyy 15 min välein |
-| 246 | Seuraavan päivän tuulivoimaennuste |
-| 247 | Aurinkovoimaennuste, kerran päivässä |
-| 248 | Aurinkovoimaennuste 72 h, päivittyy 15 min välein |
-| 165 | Seuraavan päivän kulutusennuste |
-| 166 | Kulutusennuste 72 h, päivittyy 15 min välein |
+| `archiver` | Raw archive of Fingrid forecasts (does not need the database) |
+| `db` | PostgreSQL, internal network only, no published port |
+| `migrate` | Applies database migrations on startup, then exits |
 
-## Käyttöönotto
+### Why the archiver first?
 
-Tarvitset Dockerin ja Docker Composen sekä oman Fingridin API-avaimen
-(rekisteröidy: https://data.fingrid.fi/instructions).
+Fingrid's API serves only the latest version of each forecast. An honest backtest needs
+the version that was available at decision time, so the archiver snapshots the wind,
+solar and consumption forecasts every 15 minutes as raw files. The sooner it runs, the
+sooner Fingrid's forecasts can be used as model features.
+
+| Dataset | Content |
+|---|---|
+| 245 | Wind power forecast, 72 h, updated every 15 min |
+| 246 | Wind power forecast for the next day |
+| 247 | Solar power forecast, updated once a day |
+| 248 | Solar power forecast, 72 h, updated every 15 min |
+| 165 | Consumption forecast for the next day |
+| 166 | Consumption forecast, 72 h, updated every 15 min |
+
+## Getting started
+
+You need Docker with Docker Compose and your own Fingrid API key
+(register at https://data.fingrid.fi/instructions).
 
 ```sh
 git clone https://github.com/valveo/SpotForecastFi.git
 cd SpotForecastFi
-cp .env.example .env        # lisää FINGRID_API_KEY
+cp .env.example .env        # set FINGRID_API_KEY and POSTGRES_PASSWORD
 docker compose up -d --build
 docker compose logs -f archiver
 ```
 
-Tarkista tila:
+Check the state:
 
 ```sh
 docker compose ps                       # archiver: healthy
 docker compose exec archiver python -m spotforecast healthcheck
 ```
 
-Arkisto tallentuu nimettyyn volumeen `archive`:
+The archive is stored in the named volume `archive`:
 
-    fingrid/<dataset>/<YYYY-MM-DD>/<UTC-aikaleima>_p<sivu>.json.gz
+    fingrid/<dataset>/<YYYY-MM-DD>/<UTC timestamp>_p<page>.json.gz
     status.json
 
-Jokainen tiedosto sisältää vastauksen sellaisenaan, hakuajan (UTC), pyynnön parametrit
-ja SHA-256-tarkistussumman. Arkisto kasvaa noin 1–3 Mt vuorokaudessa.
+Each file holds the response exactly as received, the fetch time (UTC), the request
+parameters and a SHA-256 checksum. The archive grows by roughly 1–3 MB a day.
 
-### Varmuuskopio
+### Backups
 
-Arkistoa ei voi myöhemmin hakea uudelleen, joten ota siitä varmuuskopio:
+Database:
+
+```sh
+docker compose exec db pg_dump -U spotforecast -Fc spotforecast > spotforecast-$(date +%F).dump
+docker compose exec -T db pg_restore -U spotforecast -d spotforecast --clean < spotforecast-<date>.dump
+```
+
+The archive cannot be fetched again later, so back it up:
 
 ```sh
 docker run --rm -v spotforecastfi_archive:/data -v "$PWD":/backup debian:trixie-slim \
   tar czf /backup/archive-$(date +%F).tar.gz -C /data .
 ```
 
-Palautus: `tar xzf archive-<päivä>.tar.gz -C /data` samalla tavalla.
+Restore the same way with `tar xzf archive-<date>.tar.gz -C /data`.
 
-### Asetukset
+### Configuration
 
-Katso [.env.example](.env.example). Tärkeimmät: `FINGRID_API_KEY`, `ARCHIVE_DATASETS`,
-`ARCHIVE_INTERVAL_MINUTES` ja `ARCHIVE_RETENTION_DAYS` (0 = säilytä kaikki; pidä 0,
-kunnes data on tuotu tietokantaan).
+See [.env.example](.env.example). The main settings are `FINGRID_API_KEY`,
+`POSTGRES_PASSWORD`, `ARCHIVE_DATASETS`, `ARCHIVE_INTERVAL_MINUTES` and
+`ARCHIVE_RETENTION_DAYS` (0 keeps everything; keep it at 0 until the data has been
+imported into the database).
 
-Arkistoija tekee kuusi kyselyä 15 minuutin välein (576 / vrk), selvästi alle
-Fingridin rajan 10 000 / vrk, ja pitää kyselyjen välillä vähintään 2,1 s.
+The archiver makes six requests every 15 minutes (576 a day), well under Fingrid's limit
+of 10,000 a day, and waits at least 2.1 s between requests.
 
-## Kehitys
+## Development
 
 ```sh
 uv sync
-uv run pytest
+uv run pytest                      # database tests are skipped without TEST_DATABASE_URL
+TEST_DATABASE_URL=postgresql+psycopg://postgres:pw@localhost:5432/spot_test uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
 
-## Tietolähteet ja ehdot
+## Data sources and terms
 
-Repo tai imaget eivät sisällä kolmansien osapuolten dataa. Jokainen asennus hakee datan
-omilla tunnuksillaan, ja käyttäjä vastaa lähteiden käyttöehdoista.
+Neither the repository nor the images contain third-party data. Each installation fetches
+data with its own credentials, and the operator is responsible for each source's terms.
 
-- Fingrid avoin data: https://data.fingrid.fi/ (lisenssi CC BY 4.0, lähdemaininta "Fingrid").
-  Älä jaa arkistoa eteenpäin tarkistamatta ehtoja.
+- Fingrid open data: https://data.fingrid.fi/ (CC BY 4.0, attribution "Fingrid").
+  Check the terms before sharing the archive with anyone.
 
-## Lisenssi
+## License
 
-[Apache-2.0](LICENSE). Katso myös [NOTICE](NOTICE).
+[Apache-2.0](LICENSE). See also [NOTICE](NOTICE).

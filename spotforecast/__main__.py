@@ -51,6 +51,14 @@ def cmd_healthcheck(_: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_migrate(args: argparse.Namespace) -> int:
+    from spotforecast.db.session import upgrade
+
+    upgrade(args.revision)
+    logging.info("database schema at %s", args.revision)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="spotforecast")
     parser.add_argument("--version", action="version", version=__version__)
@@ -60,6 +68,9 @@ def main(argv: list[str] | None = None) -> int:
     p_archive.set_defaults(func=cmd_archive)
     p_health = sub.add_parser("healthcheck", help="exit 0 if the archiver is fresh")
     p_health.set_defaults(func=cmd_healthcheck)
+    p_migrate = sub.add_parser("migrate", help="apply database migrations")
+    p_migrate.add_argument("revision", nargs="?", default="head")
+    p_migrate.set_defaults(func=cmd_migrate)
     args = parser.parse_args(argv)
     _setup_logging()
     return args.func(args)

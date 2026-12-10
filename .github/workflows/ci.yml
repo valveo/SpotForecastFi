@@ -19,6 +19,17 @@ jobs:
     strategy:
       matrix:
         python: ["3.11", "3.12"]
+    services:
+      postgres:
+        image: postgres:18-trixie
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: spot_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://postgres:test@localhost:5432/spot_test
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v6
@@ -46,7 +57,9 @@ jobs:
           context: .
           file: docker/Dockerfile
           load: true
-          tags: spotforecastfi:ci
+          tags: |
+            spotforecastfi:ci
+            ghcr.io/valveo/spotforecastfi:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -58,6 +71,16 @@ jobs:
           if docker run --rm spotforecastfi:ci archive --once; then exit 1; fi
           # No completed cycle yet: healthcheck must report unhealthy.
           if docker run --rm spotforecastfi:ci healthcheck; then exit 1; fi
+
+      - name: Compose smoke test (database + migrations on a clean host)
+        env:
+          SPOTFORECAST_VERSION: ci
+        run: |
+          printf 'POSTGRES_PASSWORD=%s\nFINGRID_API_KEY=dummy\n' "$(openssl rand -hex 16)" > .env
+          docker compose up --no-build --exit-code-from migrate db migrate
+          # Running again must be a no-op.
+          docker compose up --no-build --exit-code-from migrate db migrate
+          docker compose down -v
 
       - uses: docker/metadata-action@v5
         id: meta
