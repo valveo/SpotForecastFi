@@ -11,8 +11,8 @@ x-logging: &logging
 # Each service gets only the settings and secrets it needs (no shared env_file):
 # Compose reads .env for the ${...} values below. An empty value means "use the
 # default". Secrets: FINGRID_API_KEY (archiver, collector), ENTSOE_API_TOKEN
-# (collector), POSTGRES_PASSWORD (services that write), API_DB_PASSWORD (api,
-# read-only database role).
+# (collector), POSTGRES_PASSWORD (schema owner), API_DB_PASSWORD and ADMIN_TOKEN
+# (api, which logs in with a role that can write only the price profile).
 x-log-env: &log-env
   LOG_LEVEL: ${LOG_LEVEL:-}
 
@@ -65,7 +65,7 @@ services:
     command: ["migrate"]
     environment:
       <<: [*log-env, *db-env]
-      # Also creates or updates the read-only role the api service logs in with.
+      # Also creates or updates the database role the api service logs in with.
       API_DB_PASSWORD: ${API_DB_PASSWORD:?set API_DB_PASSWORD in .env}
     networks: [internal]
     depends_on:
@@ -147,9 +147,11 @@ services:
     command: ["api"]
     environment:
       <<: *log-env
-      # Read-only database role, created by migrate; the API never writes.
+      # Own database role, created by migrate: reads everything, writes only
+      # the price profile (tariff_profiles).
       POSTGRES_USER: spotforecast_api
       POSTGRES_PASSWORD: ${API_DB_PASSWORD:?set API_DB_PASSWORD in .env}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       API_HOST: 0.0.0.0
       API_PORT: "8000"
     # Published on localhost only. For Home Assistant on another machine set

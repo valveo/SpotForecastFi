@@ -13,6 +13,7 @@ SECRETS = {
     "API_DB_PASSWORD": "api-readonly-secret",
     "FINGRID_API_KEY": "fingrid-secret",
     "ENTSOE_API_TOKEN": "entsoe-secret",
+    "ADMIN_TOKEN": "admin-secret",
 }
 # Which secret values each service may see.
 ALLOWED = {
@@ -21,7 +22,7 @@ ALLOWED = {
     "archiver": {"fingrid-secret"},
     "collector": {"pg-owner-secret", "fingrid-secret", "entsoe-secret"},
     "forecaster": {"pg-owner-secret"},
-    "api": {"api-readonly-secret"},
+    "api": {"api-readonly-secret", "admin-secret"},
     "trainer": {"pg-owner-secret"},
 }
 

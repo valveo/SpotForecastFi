@@ -139,10 +139,10 @@ def test_tariff_missing_values_stay_null(conn):
 def test_readonly_api_role_can_read_but_not_write(engine):
     from sqlalchemy.engine import make_url
 
-    from spotforecast.db.session import ensure_readonly_role
+    from spotforecast.db.session import ensure_api_role
 
-    ensure_readonly_role(engine, "ro-test-pw")
-    ensure_readonly_role(engine, "ro-test-pw-2")  # idempotent; password change applies
+    ensure_api_role(engine, "ro-test-pw")
+    ensure_api_role(engine, "ro-test-pw-2")  # idempotent; password change applies
     url = make_url(URL).set(username="spotforecast_api", password="ro-test-pw-2")
     ro = create_engine(url)
     try:
@@ -155,18 +155,18 @@ def test_readonly_api_role_can_read_but_not_write(engine):
         ro.dispose()
 
 
-def test_api_works_with_readonly_role(engine):
-    """The api service logs in as spotforecast_api: every endpoint must work read-only."""
+def test_api_works_with_its_own_role(engine):
+    """The api service logs in as spotforecast_api: reads work, and it may save the price profile."""
     from fastapi.testclient import TestClient
     from sqlalchemy.engine import make_url
 
     from spotforecast.api.app import create_app
-    from spotforecast.db.session import ensure_readonly_role
+    from spotforecast.db.session import ensure_api_role
 
-    ensure_readonly_role(engine, "ro-api-pw")
+    ensure_api_role(engine, "ro-api-pw")
     ro = create_engine(make_url(URL).set(username="spotforecast_api", password="ro-api-pw"))
     try:
-        client = TestClient(create_app(ro))
+        client = TestClient(create_app(ro, admin_token="t"))
         for path in (
             "/health",
             "/api/v1/forecast?hours=24",
@@ -176,5 +176,13 @@ def test_api_works_with_readonly_role(engine):
             "/",
         ):
             assert client.get(path).status_code == 200, path
+        # Saving twice: an INSERT, then an UPDATE that closes the previous version.
+        auth = {"Authorization": "Bearer t"}
+        for margin in (0.5, 0.6):
+            body = {"name": "oma", "vat_rate": 25.5, "margin_snt_kwh": margin}
+            r = client.put("/api/v1/tariff-profile", json=body, headers=auth)
+            assert r.status_code == 200, r.text
     finally:
         ro.dispose()
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM tariff_profiles"))

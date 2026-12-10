@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpotForecastFi · price profile</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d2330; --muted: #5b6475; --bg: #ffffff; --card: #f4f6f9; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e6e9ef; --muted: #9aa3b5; --bg: #12151b; --card: #1b2029; } }
+  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+  main { max-width: 860px; margin: 0 auto; padding: 20px 16px 40px; }
+  h1 { font-size: 20px; margin: 0 0 4px; } h2 { font-size: 16px; margin: 22px 0 8px; }
+  .sub, .hint { color: var(--muted); } .hint { font-size: 13px; }
+  fieldset { border: 0; background: var(--card); border-radius: 10px; padding: 12px 14px; margin: 0 0 12px; }
+  .row { display: grid; grid-template-columns: 220px 120px 1fr; gap: 10px; align-items: center; margin: 6px 0; }
+  input, select, button { font: inherit; color: inherit; }
+  input[type=number], input[type=text], input[type=password], input[type=time] { padding: 4px 6px; border: 1px solid var(--muted); border-radius: 5px; background: var(--bg); width: 100%; box-sizing: border-box; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 4px; vertical-align: middle; }
+  td.days label { margin-right: 4px; white-space: nowrap; }
+  button { padding: 6px 14px; border-radius: 6px; border: 1px solid var(--muted); background: var(--bg); cursor: pointer; }
+  button.primary { background: #2f6fdf; color: #fff; border-color: #2f6fdf; }
+  .ok { color: #1e8449; } .err { color: #c0392b; white-space: pre-line; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Price profile</h1>
+  <p class="sub">Enter the variable unit prices from your own contract and bill, in c/kWh. Leave a field empty if you do not know it: an empty field is not treated as zero, and the total price stays unavailable until every field is filled. <a href="./">Back to the chart</a></p>
+  <form id="form">
+    <fieldset>
+      <div class="row"><strong>Component</strong><strong>c/kWh</strong><strong>Value includes VAT?</strong></div>
+      <div class="row"><label for="margin">Retail margin</label><input id="margin" type="number" step="any"><label><input id="margin_vat" type="checkbox"> includes VAT</label></div>
+      <div class="row"><label for="tax">Electricity tax (incl. security of supply fee if you want)</label><input id="tax" type="number" step="any" min="0"><label><input id="tax_vat" type="checkbox"> includes VAT</label></div>
+      <div class="row"><label for="transfer">Transfer fee, default</label><input id="transfer" type="number" step="any" min="0"><label><input id="transfer_vat" type="checkbox"> includes VAT (also the rules below)</label></div>
+      <div class="row"><label for="vat">VAT rate, %</label><input id="vat" type="number" step="any" min="0" max="99.9"><span class="hint">VAT is added once to the total without VAT.</span></div>
+    </fieldset>
+
+    <h2>Time-of-use transfer fee (optional)</h2>
+    <p class="hint">Finnish local time, 15-minute steps. A window whose end is before its start crosses midnight (for example night 22:00–07:00); days and months mean the day the window starts. Windows may not overlap; other times use the default transfer fee.</p>
+    <fieldset>
+      <table>
+        <thead><tr><th>Name</th><th>c/kWh</th><th>From</th><th>To</th><th>Days</th><th>Months</th><th></th></tr></thead>
+        <tbody id="rules"></tbody>
+      </table>
+      <button type="button" id="add">Add a window</button>
+    </fieldset>
+
+    <h2>Save</h2>
+    <fieldset>
+      <div class="row"><label for="token">Admin token</label><input id="token" type="password" autocomplete="off"><span class="hint">ADMIN_TOKEN from the server's .env. Not stored by this page.</span></div>
+      <button class="primary" type="submit">Save as a new version</button>
+      <span id="status"></span>
+    </fieldset>
+    <p class="hint" id="version"></p>
+  </form>
+</main>
+<script>
+const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+const $ = (id) => document.getElementById(id);
+const num = (el) => el.value.trim() === "" ? null : Number(el.value);
+const setNum = (el, v) => { el.value = v === null || v === undefined ? "" : String(v); };
+
+function ruleRow(rule = { name: "night", price: "", start: "22:00", end: "07:00", days: DAYS, months: [1,2,3,4,5,6,7,8,9,10,11,12] }) {
+  const tr = document.createElement("tr");
+  const days = DAYS.map((d) => `<label><input type="checkbox" value="${d}" ${rule.days.includes(d) ? "checked" : ""}>${d}</label>`).join("");
+  tr.innerHTML = `<td><input type="text" class="name"></td><td><input type="number" step="any" min="0" class="price"></td>
+    <td><input type="time" step="900" class="start"></td><td><input type="time" step="900" class="end"></td>
+    <td class="days">${days}</td><td><input type="text" class="months" title="Month numbers, e.g. 11,12,1,2,3"></td>
+    <td><button type="button" class="remove" aria-label="Remove">✕</button></td>`;
+  tr.querySelector(".name").value = rule.name;
+  setNum(tr.querySelector(".price"), rule.price === "" ? null : rule.price);
+  tr.querySelector(".start").value = rule.start;
+  tr.querySelector(".end").value = rule.end === "24:00" ? "00:00" : rule.end;
+  tr.querySelector(".months").value = rule.months.join(",");
+  tr.querySelector(".remove").addEventListener("click", () => tr.remove());
+  $("rules").appendChild(tr);
+}
+
+function collect() {
+  const rules = [...$("rules").querySelectorAll("tr")].map((tr) => ({
+    name: tr.querySelector(".name").value.trim(),
+    price: num(tr.querySelector(".price")),
+    start: tr.querySelector(".start").value,
+    end: tr.querySelector(".end").value,
+    days: [...tr.querySelectorAll(".days input:checked")].map((i) => i.value),
+    months: tr.querySelector(".months").value.split(",").map((m) => m.trim()).filter(Boolean).map(Number),
+  }));
+  return {
+    margin_snt_kwh: num($("margin")),
+    electricity_tax_snt_kwh: num($("tax")),
+    transfer_default_snt_kwh: num($("transfer")),
+    vat_rate: num($("vat")),
+    transfer_rules: rules,
+    includes_vat: { margin: $("margin_vat").checked, electricity_tax: $("tax_vat").checked, transfer: $("transfer_vat").checked },
+  };
+}
+
+function show(data) {
+  const p = data.profile;
+  $("version").textContent = p
+    ? `Version ${data.version}, ${new Date(data.valid_from).getUTCFullYear() === 1970 ? "applies to all history" : "valid from " + new Date(data.valid_from).toLocaleString("fi-FI", { timeZone: "Europe/Helsinki" })}. ${data.complete ? "Complete." : "Missing: " + data.missing.join(", ") + "."}`
+    : "No price profile saved yet.";
+  if (!p) return;
+  setNum($("margin"), p.margin_snt_kwh); setNum($("tax"), p.electricity_tax_snt_kwh);
+  setNum($("transfer"), p.transfer_default_snt_kwh); setNum($("vat"), p.vat_rate);
+  $("margin_vat").checked = !!p.includes_vat.margin; $("tax_vat").checked = !!p.includes_vat.electricity_tax;
+  $("transfer_vat").checked = !!p.includes_vat.transfer;
+  $("rules").innerHTML = "";
+  p.transfer_rules.forEach((r) => ruleRow(r));
+}
+
+function errorText(body) {
+  if (typeof body.detail === "string") return body.detail;
+  if (Array.isArray(body.detail)) return body.detail.map((d) => `${d.loc.slice(1).join(".")}: ${d.msg}`).join("\n");
+  return JSON.stringify(body);
+}
+
+$("add").addEventListener("click", () => ruleRow());
+$("form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const status = $("status");
+  status.className = ""; status.textContent = "Saving…";
+  const r = await fetch("api/v1/tariff-profile", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${$("token").value}` },
+    body: JSON.stringify(collect()),
+  });
+  const body = await r.json().catch(() => ({ detail: r.statusText }));
+  if (r.ok) { status.className = "ok"; status.textContent = "Saved."; show(body); }
+  else { status.className = "err"; status.textContent = errorText(body); }
+});
+
+fetch("api/v1/tariff-profile").then((r) => r.json()).then(show).catch((e) => { $("version").textContent = `Could not load: ${e}`; });
+</script>
+</body>
+</html>

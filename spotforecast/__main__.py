@@ -275,14 +275,14 @@ def cmd_api(_: argparse.Namespace) -> int:
 
 
 def cmd_migrate(args: argparse.Namespace) -> int:
-    from spotforecast.db.session import API_ROLE, ensure_readonly_role, make_engine, upgrade
+    from spotforecast.db.session import API_ROLE, ensure_api_role, make_engine, upgrade
 
     upgrade(args.revision)
     logging.info("database schema at %s", args.revision)
     password = os.environ.get("API_DB_PASSWORD", "").strip()
     if password:
-        ensure_readonly_role(make_engine(), password)
-        logging.info("read-only role %s is up to date", API_ROLE)
+        ensure_api_role(make_engine(), password)
+        logging.info("API role %s is up to date", API_ROLE)
     return 0
 
 

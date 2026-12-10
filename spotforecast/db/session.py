@@ -56,13 +56,16 @@ def batches(rows: list, size: int = UPSERT_BATCH_ROWS):
 
 
 API_ROLE = "spotforecast_api"
+# The only tables the API may change.
+WRITABLE_TABLES = ("tariff_profiles",)
 
 
-def ensure_readonly_role(engine: Engine, password: str, role: str = API_ROLE) -> None:
-    """Create or update a login role that can only read the schema (for the API).
+def ensure_api_role(engine: Engine, password: str, role: str = API_ROLE) -> None:
+    """Create or update the API's login role: read everything, write only the price profile.
 
     SELECT on every current table, and by default on tables later migrations
-    add. Run as the schema owner after migrating; safe to repeat.
+    add; INSERT and UPDATE only on WRITABLE_TABLES (the settings page saves the
+    price profile). Run as the schema owner after migrating; safe to repeat.
     """
     from psycopg import sql
 
@@ -84,6 +87,13 @@ def ensure_readonly_role(engine: Engine, password: str, role: str = API_ROLE) ->
                 "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public GRANT SELECT ON TABLES TO {}"
             ).format(sql.Identifier(owner), ident),
         ]
+        for table in WRITABLE_TABLES:
+            statements.append(
+                sql.SQL("GRANT INSERT, UPDATE ON {} TO {}").format(sql.Identifier(table), ident)
+            )
+            seq = conn.exec_driver_sql("SELECT pg_get_serial_sequence(%s, 'id')", (table,)).scalar()
+            if seq:
+                statements.append(sql.SQL("GRANT USAGE ON SEQUENCE {} TO {}").format(sql.SQL(seq), ident))
         with raw.cursor() as cur:
             for stmt in statements:
                 cur.execute(stmt)

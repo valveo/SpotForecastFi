@@ -18,12 +18,23 @@
   #chart { width: 100%; height: 420px; }
   .note { color: var(--muted); font-size: 13px; margin-top: 10px; }
   .err { color: #c0392b; }
+  .bar { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-bottom: 12px; }
+  .seg button { font: inherit; padding: 5px 12px; border: 1px solid var(--muted); background: transparent; color: var(--fg); cursor: pointer; }
+  .seg button:first-child { border-radius: 6px 0 0 6px; } .seg button:last-child { border-radius: 0 6px 6px 0; border-left: 0; }
+  .seg button[aria-pressed="true"] { background: var(--card); font-weight: 600; }
+  a { color: inherit; }
 </style>
 </head>
 <body>
 <main>
   <h1>SpotForecastFi</h1>
-  <p class="sub">Day-ahead spot price for Finland, without tax (c/kWh). Times in Finnish time.</p>
+  <p class="sub" id="sub">Day-ahead spot price for Finland, without tax (c/kWh). Times in Finnish time.</p>
+  <div class="bar">
+    <div class="seg" role="group" aria-label="Price view">
+      <button type="button" data-mode="spot">Spot price</button><button type="button" data-mode="total">Total price</button>
+    </div>
+    <a href="settings">Price profile settings</a>
+  </div>
   <div class="tiles">
     <div class="tile"><div class="k">Now</div><div class="v" id="now">–</div></div>
     <div class="tile"><div class="k">Cheapest 3 h (next 48 h)</div><div class="v" id="cheap">–</div></div>
@@ -31,6 +42,7 @@
   </div>
   <div id="chart" role="img" aria-label="Price chart: confirmed prices solid, forecast dashed with range shaded"></div>
   <p class="note">Solid: confirmed prices. Dashed: forecast (median) with the P10–P90 range shaded. A forecast is a guide for steering consumption, not a promise.</p>
+  <p class="note" id="profile-note" hidden></p>
   <p class="note err" id="error" hidden></p>
 </main>
 <script src="vendor/echarts.min.js"></script>
@@ -38,45 +50,76 @@
 const fmtTime = new Intl.DateTimeFormat("fi-FI", { timeZone: "Europe/Helsinki", weekday: "short", hour: "2-digit", minute: "2-digit" });
 const fmt = (v) => v === null || v === undefined ? "–" : v.toFixed(2).replace(".", ",");
 
+let mode = localStorage.getItem("priceMode") === "total" ? "total" : "spot";
+let chart = null;
+
+function valueOf(p, key) {
+  if (mode === "spot") return p[{ mid: "price_snt_kwh", low: "low_snt_kwh", high: "high_snt_kwh" }[key]];
+  if (!p.total) return null;
+  return p.total[{ mid: "total_gross", low: "low_gross", high: "high_gross" }[key]];
+}
+
+function tooltip(params, items) {
+  if (!params.length) return "";
+  const t = params[0].value[0];
+  const p = items.find((i) => Date.parse(i.start) <= t && t < Date.parse(i.end));
+  if (!p) return "";
+  const head = `${fmtTime.format(new Date(p.start))} · ${p.state}`;
+  if (mode === "spot" || !p.total) return `${head}<br>${fmt(valueOf(p, "mid"))} c/kWh`;
+  const b = p.total;
+  return [head, `Spot ${fmt(b.spot)}`, `Margin ${fmt(b.margin)}`, `Transfer ${fmt(b.transfer)}`,
+    `Electricity tax ${fmt(b.electricity_tax)}`, `Without VAT ${fmt(b.total_net)}`, `VAT ${fmt(b.vat)}`,
+    `<b>Total ${fmt(b.total_gross)} c/kWh</b>`].join("<br>");
+}
+
 async function load() {
+  const q = mode === "total" ? "&price_mode=total" : "";
   const [tl, cp, health] = await Promise.all([
-    fetch("api/v1/timeline?hours=72").then((r) => r.json()),
-    fetch("api/v1/cheap-periods?hours=3&within=48&count=1").then((r) => r.json()),
+    fetch(`api/v1/timeline?hours=72${q}`).then((r) => r.json()),
+    fetch(`api/v1/cheap-periods?hours=3&within=48&count=1${q}`).then((r) => r.json()),
     fetch("health").then((r) => r.ok ? r.json() : null).catch(() => null),
   ]);
+  for (const b of document.querySelectorAll(".seg button")) b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
+  document.getElementById("sub").textContent = mode === "total"
+    ? "Total price with your margin, transfer, electricity tax and VAT (c/kWh). Times in Finnish time."
+    : "Day-ahead spot price for Finland, without tax (c/kWh). Times in Finnish time.";
+  const note = document.getElementById("profile-note");
+  const prof = tl.tariff_profile;
+  note.hidden = mode === "spot" || (prof && prof.complete);
+  note.textContent = prof ? `The price profile is missing: ${prof.missing.join(", ")}.` : "No price profile yet: add one on the settings page.";
+
   const confirmed = [], forecast = [], low = [], band = [];
   const now = Date.now();
   let current = null;
   for (const p of tl.timeline) {
     const t = Date.parse(p.start), end = Date.parse(p.end);
+    const v = valueOf(p, "mid");
     if (t <= now && now < end) current = p;
+    if (v === null || v === undefined) continue;
     if (p.state === "confirmed") {
-      confirmed.push([t, p.price_snt_kwh], [end - 1, p.price_snt_kwh]);
-    } else if (p.price_snt_kwh !== null) {
-      forecast.push([t, p.price_snt_kwh], [end - 1, p.price_snt_kwh]);
-      if (p.low_snt_kwh !== null && p.high_snt_kwh !== null) {
-        low.push([t, p.low_snt_kwh], [end - 1, p.low_snt_kwh]);
-        band.push([t, p.high_snt_kwh - p.low_snt_kwh], [end - 1, p.high_snt_kwh - p.low_snt_kwh]);
+      confirmed.push([t, v], [end - 1, v]);
+    } else {
+      forecast.push([t, v], [end - 1, v]);
+      const lo = valueOf(p, "low"), hi = valueOf(p, "high");
+      if (lo !== null && lo !== undefined && hi !== null && hi !== undefined) {
+        low.push([t, lo], [end - 1, lo]);
+        band.push([t, hi - lo], [end - 1, hi - lo]);
       }
     }
   }
   // Join the forecast line to the last confirmed point.
   if (confirmed.length && forecast.length) forecast.unshift(confirmed[confirmed.length - 1]);
 
-  document.getElementById("now").textContent = current ? `${fmt(current.price_snt_kwh)} c/kWh` : "–";
+  document.getElementById("now").textContent = current && valueOf(current, "mid") !== null ? `${fmt(valueOf(current, "mid"))} c/kWh` : "–";
   const c = cp.periods[0];
   document.getElementById("cheap").textContent = c ? `${fmtTime.format(new Date(c.start))} · ${fmt(c.mean_price_snt_kwh)}` : "–";
   document.getElementById("model").textContent = health && health.active_model ? health.active_model : "none yet";
 
-  const chart = echarts.init(document.getElementById("chart"), window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : null);
+  chart = chart || echarts.init(document.getElementById("chart"), window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : null);
   chart.setOption({
     backgroundColor: "transparent",
     grid: { left: 48, right: 16, top: 24, bottom: 48 },
-    tooltip: {
-      trigger: "axis",
-      valueFormatter: (v) => `${fmt(v)} c/kWh`,
-      axisPointer: { type: "line" },
-    },
+    tooltip: { trigger: "axis", formatter: (params) => tooltip(params, tl.timeline), axisPointer: { type: "line" } },
     legend: { bottom: 0, data: ["Confirmed", "Forecast"] },
     xAxis: {
       type: "time",
@@ -90,15 +133,25 @@ async function load() {
       { name: "Forecast", type: "line", data: forecast, symbol: "none", lineStyle: { width: 2, type: "dashed", color: "#2f6fdf" } },
       { type: "line", markLine: { symbol: "none", silent: true, data: [{ xAxis: now }], lineStyle: { color: "#999" }, label: { formatter: "now" } } },
     ],
-  });
-  window.addEventListener("resize", () => chart.resize());
+  }, true);
 }
 
-load().catch((e) => {
+window.addEventListener("resize", () => chart && chart.resize());
+for (const b of document.querySelectorAll(".seg button")) {
+  b.addEventListener("click", () => {
+    mode = b.dataset.mode;
+    localStorage.setItem("priceMode", mode);
+    load().catch(showError);
+  });
+}
+
+function showError(e) {
   const el = document.getElementById("error");
   el.hidden = false;
   el.textContent = `Could not load data: ${e}`;
-});
+}
+
+load().catch(showError);
 </script>
 </body>
 </html>
