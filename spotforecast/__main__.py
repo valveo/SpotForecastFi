@@ -232,10 +232,104 @@ def cmd_train(args: argparse.Namespace) -> int:
         "test_until": str(args.until),
         "by_model": metrics,
     }
+    model.manifest["price_sources"] = _price_sources(engine)
     out = Path(args.out or f"/data/models/local-{datetime.now(UTC):%Y%m%dT%H%M}")
     model.save(out)
     print(f"\nsaved {out}")
     return 0
+
+
+def _price_sources(engine) -> dict[str, int]:
+    """Rows of FI prices per source that the model's data came from."""
+    from sqlalchemy import text
+
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT source, count(*) FROM best_market_prices WHERE area = 'FI' GROUP BY source")
+        ).all()
+    return {source: count for source, count in rows}
+
+
+def cmd_package_model(args: argparse.Namespace) -> int:
+    import json
+
+    from spotforecast.models.release import package
+    from spotforecast.models.weather_model import MANIFEST_FILE, ModelError
+
+    model_dir = Path(args.model_dir)
+    manifest = json.loads((model_dir / MANIFEST_FILE).read_text(encoding="utf-8"))
+    sources = manifest.get("price_sources", {})
+    if set(sources) - {"entsoe"}:
+        logging.warning(
+            "this model was trained partly on prices from %s; check those sources' terms "
+            "before publishing it",
+            ", ".join(sorted(set(sources) - {"entsoe"})),
+        )
+    try:
+        path = package(model_dir, Path(args.out))
+    except (ModelError, OSError, ValueError, KeyError) as exc:
+        logging.error("cannot package %s: %s", model_dir, exc)
+        return 1
+    print(path)
+    return 0
+
+
+def cmd_verify_model(args: argparse.Namespace) -> int:
+    import tempfile
+
+    from spotforecast.models.release import ReleaseError, extract, verify_signature
+    from spotforecast.models.weather_model import ModelError, WeatherModel
+
+    archive = Path(args.archive)
+    if args.bundle and not args.tag:
+        logging.error("--bundle needs --tag (the release tag it was signed for)")
+        return 2
+    try:
+        if args.bundle:
+            verify_signature(archive, Path(args.bundle), args.repo, args.tag)
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "model"
+            extract(archive, target)
+            model = WeatherModel.load(target)
+    except (ReleaseError, ModelError, OSError, ValueError, KeyError) as exc:
+        logging.error("%s: %s", archive.name, exc)
+        return 1
+    print(
+        f"{archive.name}: ok, cutoff {model.manifest['training_cutoff']}, sha256 {model.manifest['sha256']}"
+    )
+    return 0
+
+
+def cmd_update_models(args: argparse.Namespace) -> int:
+    from spotforecast.models.release import ReleaseError
+    from spotforecast.models.updater import Updater, UpdaterSettings
+
+    try:
+        settings = UpdaterSettings.from_env()
+    except ValueError as exc:
+        logging.error("bad model updater setting: %s", exc)
+        return 2
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    if not settings.enabled:
+        logging.info("MODEL_UPDATES is off: prebuilt models are not fetched")
+        if not args.once:
+            stop.wait()  # stay up quietly, so the restart policy does not loop
+        return 0
+    updater = Updater(settings)
+    try:
+        if args.once:
+            try:
+                updater.update()
+            except (ReleaseError, OSError, ValueError) as exc:
+                logging.error("model update failed: %s", exc)
+                return 1
+            return 0
+        updater.run_forever(stop)
+        return 0
+    finally:
+        updater.close()
 
 
 def _forecaster_settings():
@@ -325,6 +419,19 @@ def main(argv: list[str] | None = None) -> int:
     p_train.add_argument("--valid-days", type=int, default=60)
     p_train.add_argument("--out", help="model directory, default /data/models/local-<time>")
     p_train.set_defaults(func=cmd_train)
+    p_package = sub.add_parser("package-model", help="make a release archive of a trained model")
+    p_package.add_argument("model_dir")
+    p_package.add_argument("--out", default=".", help="output directory")
+    p_package.set_defaults(func=cmd_package_model)
+    p_verify = sub.add_parser("verify-model", help="check a model archive (and its Sigstore bundle)")
+    p_verify.add_argument("archive")
+    p_verify.add_argument("--bundle", help="Sigstore bundle; without it only the contents are checked")
+    p_verify.add_argument("--repo", default="valveo/SpotForecastFi")
+    p_verify.add_argument("--tag", help="release tag the bundle was made for")
+    p_verify.set_defaults(func=cmd_verify_model)
+    p_update = sub.add_parser("update-models", help="install signed prebuilt models from GitHub Releases")
+    p_update.add_argument("--once", action="store_true", help="check once and exit")
+    p_update.set_defaults(func=cmd_update_models)
     p_forecast = sub.add_parser("forecast", help="hourly price forecasts into the database (phase 4)")
     p_forecast.add_argument("--once", action="store_true", help="forecast once and exit")
     p_forecast.set_defaults(func=cmd_forecast)

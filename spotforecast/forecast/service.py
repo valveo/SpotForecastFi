@@ -9,6 +9,7 @@ unavailable with null prices, never as made-up numbers.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from collections.abc import Callable
@@ -25,6 +26,7 @@ from spotforecast.db.models import ModelVersion, PriceForecast
 from spotforecast.evaluation.data import load_feature_data
 from spotforecast.features.weather_model import FeatureData, build_features
 from spotforecast.models.baselines import median_4_weeks, same_hour_last_week
+from spotforecast.models.release import RELEASE_DIR_PREFIX, RELEASE_INFO, release_dirs
 from spotforecast.models.weather_model import MANIFEST_FILE, ModelError, WeatherModel
 
 log = logging.getLogger(__name__)
@@ -35,25 +37,42 @@ HORIZON_HOURS = 72
 @dataclass(frozen=True)
 class ForecasterSettings:
     models_dir: Path = Path("/data/models")
-    model_dir: Path | None = None  # pin one model; default: newest valid one in models_dir
+    model_dir: Path | None = None  # pin one model; default: see model_candidates
     locations: tuple[str, ...] = ()
     weather_model: str = "ecmwf_ifs"
     horizon_hours: int = HORIZON_HOURS
 
 
-def find_model(settings: ForecasterSettings) -> WeatherModel | None:
-    candidates = (
-        [settings.model_dir]
-        if settings.model_dir
-        else sorted((p.parent for p in settings.models_dir.glob(f"*/{MANIFEST_FILE}")), reverse=True)
+def model_candidates(settings: ForecasterSettings) -> list[Path]:
+    """MODEL_DIR if set; else signed release models (newest first), then local ones.
+
+    A local model is used only when no release model loads, or when MODEL_DIR pins it.
+    """
+    if settings.model_dir:
+        return [settings.model_dir]
+    releases = release_dirs(settings.models_dir)
+    local = sorted(
+        (
+            p.parent
+            for p in settings.models_dir.glob(f"*/{MANIFEST_FILE}")
+            if not p.parent.name.startswith((RELEASE_DIR_PREFIX, "."))
+        ),
+        reverse=True,
     )
-    for directory in candidates:
+    return [*releases, *local]
+
+
+def find_model(settings: ForecasterSettings) -> WeatherModel | None:
+    for directory in model_candidates(settings):
         try:
             model = WeatherModel.load(directory, settings.locations)
         except (ModelError, OSError, ValueError, KeyError) as exc:
             log.warning("skip model %s: %s", directory, exc)
             continue
         model.manifest["_dir"] = str(directory)
+        info = directory / RELEASE_INFO
+        if info.exists():
+            model.manifest["release"] = json.loads(info.read_text(encoding="utf-8"))
         return model
     return None
 
