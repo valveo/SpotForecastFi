@@ -1,0 +1,9 @@
+SpotForecastFi
+Copyright 2026 SpotForecastFi contributors
+
+This product is licensed under the Apache License, Version 2.0.
+
+This software does not include third-party electricity market, grid or
+weather data. Each installation retrieves data with its own credentials,
+and the operator is responsible for complying with the terms of each data
+source (Fingrid, ENTSO-E, Open-Meteo and others). See README.md.

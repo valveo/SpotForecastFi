@@ -1,0 +1,38 @@
+# SpotForecastFi. Copy .env.example to .env, add your keys, then:
+#   docker compose up -d --build
+name: spotforecastfi
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  archiver:
+    image: ghcr.io/valveo/spotforecastfi:${SPOTFORECAST_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    command: ["archive"]
+    env_file: .env
+    environment:
+      ARCHIVE_DIR: /data/archive
+    volumes:
+      - archive:/data/archive
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-m", "spotforecast", "healthcheck"]
+      interval: 5m
+      timeout: 10s
+      start_period: 3m
+      retries: 2
+    logging: *logging
+
+volumes:
+  archive:
