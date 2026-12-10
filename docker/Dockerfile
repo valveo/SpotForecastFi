@@ -13,9 +13,13 @@ FROM python:3.13-slim-trixie AS runtime
 LABEL org.opencontainers.image.source="https://github.com/valveo/SpotForecastFi" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.description="SpotForecastFi: Finnish day-ahead electricity price forecasts"
+# LightGBM needs the OpenMP runtime.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libgomp1 \
+ && rm -rf /var/lib/apt/lists/*
 RUN groupadd --system --gid 10001 app \
  && useradd --system --uid 10001 --gid app --home-dir /app --shell /usr/sbin/nologin app \
- && mkdir -p /data/archive /data/raw && chown -R app:app /data
+ && mkdir -p /data/archive /data/raw /data/models && chown -R app:app /data
 COPY --from=build --chown=app:app /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 ARCHIVE_DIR=/data/archive
 USER app

@@ -99,31 +99,113 @@ def cmd_backfill(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_backtest(args: argparse.Namespace) -> int:
+def _backtest_models(args, hourly, engine):
+    """Name -> forecaster for every model given on the command line."""
     from functools import partial
 
+    from spotforecast.models.baselines import BASELINES
+
+    models = {}
+    for name in args.models:
+        if name in BASELINES:
+            models[name] = partial(BASELINES[name], hourly)
+        elif name.startswith("weather:"):
+            from spotforecast.collect.collector import CollectorSettings
+            from spotforecast.evaluation.data import load_feature_data
+            from spotforecast.models.weather_model import WeatherModel
+
+            locations = tuple(loc.name for loc in CollectorSettings.from_env().weather_locations)
+            model = WeatherModel.load(Path(name.split(":", 1)[1]), locations)
+            data = load_feature_data(engine, locations, model.manifest["weather"].get("model", "ecmwf_ifs"))
+            models[name] = model.forecaster(data)
+        else:
+            raise SystemExit(f"unknown model {name!r}: use last-week, median-4w or weather:<model dir>")
+    return models
+
+
+def cmd_backtest(args: argparse.Namespace) -> int:
     import pandas as pd
 
     from spotforecast.db.session import make_engine
     from spotforecast.evaluation.backtest import run_backtest, summarise
     from spotforecast.evaluation.data import load_prices
-    from spotforecast.models.baselines import BASELINES
     from spotforecast.timeutil import to_hourly
 
-    raw = load_prices(make_engine(), args.area)
+    engine = make_engine()
+    raw = load_prices(engine, args.area)
     if raw.empty:
         logging.error("no prices for %s in the database; run backfill --only prices first", args.area)
         return 1
     hourly = to_hourly(raw)
     pd.set_option("display.width", 200)
-    for name in args.models:
-        results = run_backtest(partial(BASELINES[name], hourly), hourly, raw, args.since, args.until)
+    for name, model in _backtest_models(args, hourly, engine).items():
+        results = run_backtest(model, hourly, raw, args.since, args.until)
         print(f"\n== {name} ({args.since}..{args.until}) ==")
         print(summarise(results).round(3).to_string())
         if args.csv:
             results.assign(model=name).to_csv(
                 args.csv, mode="a", index=False, header=not Path(args.csv).exists()
             )
+    return 0
+
+
+def cmd_train(args: argparse.Namespace) -> int:
+    from functools import partial
+
+    import pandas as pd
+
+    from spotforecast.collect.collector import CollectorSettings
+    from spotforecast.db.session import make_engine
+    from spotforecast.evaluation.backtest import run_backtest, summarise
+    from spotforecast.evaluation.data import load_feature_data, load_prices
+    from spotforecast.models.baselines import BASELINES
+    from spotforecast.models.weather_model import train, training_rows
+    from spotforecast.timeutil import HELSINKI
+
+    settings = CollectorSettings.from_env()
+    locations = tuple(loc.name for loc in settings.weather_locations)
+    engine = make_engine()
+    data = load_feature_data(engine, locations, settings.weather_model)
+    if data.prices["FI"].empty or data.weather.empty:
+        logging.error("need FI prices and weather runs; run backfill first")
+        return 1
+    test_first = args.until - timedelta(days=args.test_days - 1)
+    valid_first = test_first - timedelta(days=args.valid_days)
+    logging.info(
+        "train ..%s, validate %s..%s, locked test %s..%s",
+        valid_first - timedelta(days=1),
+        valid_first,
+        test_first - timedelta(days=1),
+        test_first,
+        args.until,
+    )
+    rows = training_rows(data, args.since, test_first - timedelta(days=1))
+    valid_from = pd.Timestamp(datetime.combine(valid_first, datetime.min.time()), tz=HELSINKI).tz_convert(
+        "UTC"
+    )
+    weather_meta = {"model": settings.weather_model, "variables": list(settings.weather_variables)}
+    model = train(rows, locations, valid_from, weather_meta)
+
+    raw = load_prices(engine, "FI")
+    hourly = data.prices["FI"]
+    candidates = {"weather": model.forecaster(data)} | {
+        name: partial(fn, hourly) for name, fn in BASELINES.items()
+    }
+    metrics = {}
+    pd.set_option("display.width", 200)
+    for name, fc in candidates.items():
+        summary = summarise(run_backtest(fc, hourly, raw, test_first, args.until))
+        metrics[name] = {str(k): v for k, v in summary.round(4).to_dict(orient="index").items()}
+        print(f"\n== {name}: locked test {test_first}..{args.until} ==")
+        print(summary.round(3).to_string())
+    model.manifest["metrics"] = {
+        "test_from": str(test_first),
+        "test_until": str(args.until),
+        "by_model": metrics,
+    }
+    out = Path(args.out or f"/data/models/local-{datetime.now(UTC):%Y%m%dT%H%M}")
+    model.save(out)
+    print(f"\nsaved {out}")
     return 0
 
 
@@ -156,9 +238,18 @@ def main(argv: list[str] | None = None) -> int:
     p_backtest.add_argument("--since", type=date.fromisoformat, required=True, help="first decision day")
     p_backtest.add_argument("--until", type=date.fromisoformat, required=True, help="last decision day")
     p_backtest.add_argument("--area", default="FI")
-    p_backtest.add_argument("--models", nargs="+", default=["last-week", "median-4w"])
+    p_backtest.add_argument(
+        "--models", nargs="+", default=["last-week", "median-4w"], help="last-week, median-4w, weather:<dir>"
+    )
     p_backtest.add_argument("--csv", help="append per-day results to this CSV file")
     p_backtest.set_defaults(func=cmd_backtest)
+    p_train = sub.add_parser("train", help="train the WeatherModel and score it on a locked test period")
+    p_train.add_argument("--since", type=date.fromisoformat, required=True, help="first decision day")
+    p_train.add_argument("--until", type=date.fromisoformat, required=True, help="last decision day")
+    p_train.add_argument("--test-days", type=int, default=90)
+    p_train.add_argument("--valid-days", type=int, default=60)
+    p_train.add_argument("--out", help="model directory, default /data/models/local-<time>")
+    p_train.set_defaults(func=cmd_train)
     p_migrate = sub.add_parser("migrate", help="apply database migrations")
     p_migrate.add_argument("revision", nargs="?", default="head")
     p_migrate.set_defaults(func=cmd_migrate)

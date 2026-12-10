@@ -82,6 +82,19 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  # Optional local training: docker compose --profile trainer run --rm trainer train --since ... --until ...
+  trainer:
+    <<: *app
+    profiles: [trainer]
+    command: ["--help"]
+    networks: [internal]
+    volumes:
+      - models:/data/models
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
 networks:
   # The database is reachable only from this network, which has no internet access.
   internal:
@@ -91,4 +104,5 @@ networks:
 volumes:
   archive:
   raw:
+  models:
   pgdata:
