@@ -11,7 +11,7 @@ MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 
 
 def database_url(env: dict[str, str] | None = None) -> str:
-    env = dict(os.environ if env is None else env)
+    env = {k: v for k, v in (os.environ if env is None else env).items() if v.strip()}
     url = env.get("DATABASE_URL", "").strip()
     if url:
         return url
@@ -53,3 +53,37 @@ UPSERT_BATCH_ROWS = 1000
 def batches(rows: list, size: int = UPSERT_BATCH_ROWS):
     for i in range(0, len(rows), size):
         yield rows[i : i + size]
+
+
+API_ROLE = "spotforecast_api"
+
+
+def ensure_readonly_role(engine: Engine, password: str, role: str = API_ROLE) -> None:
+    """Create or update a login role that can only read the schema (for the API).
+
+    SELECT on every current table, and by default on tables later migrations
+    add. Run as the schema owner after migrating; safe to repeat.
+    """
+    from psycopg import sql
+
+    with engine.begin() as conn:
+        raw = conn.connection.driver_connection
+        exists = conn.exec_driver_sql("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).first()
+        verb = "ALTER" if exists else "CREATE"
+        db_name = conn.exec_driver_sql("SELECT current_database()").scalar()
+        owner = conn.exec_driver_sql("SELECT current_user").scalar()
+        ident = sql.Identifier(role)
+        statements = [
+            sql.SQL(verb + " ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD {}").format(
+                ident, sql.Literal(password)
+            ),
+            sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(db_name), ident),
+            sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(ident),
+            sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {}").format(ident),
+            sql.SQL(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public GRANT SELECT ON TABLES TO {}"
+            ).format(sql.Identifier(owner), ident),
+        ]
+        with raw.cursor() as cur:
+            for stmt in statements:
+                cur.execute(stmt)
