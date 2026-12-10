@@ -143,7 +143,8 @@ def test_backfill_uses_run_plus_delay_and_skips_missing_runs(db, tmp_path):
         return handler_for()(request)
 
     collector = _collector(db, tmp_path, httpx.MockTransport(handler))
-    collector.backfill(datetime(2026, 12, 10).date(), datetime(2026, 12, 11).date(), {"weather"})
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    collector.backfill(datetime(2026, 12, 10).date(), datetime(2026, 12, 11).date(), {"weather"}, now=now)
     with db.connect() as conn:
         rows = conn.execute(
             text("SELECT issued_at, available_at, availability_basis FROM source_runs ORDER BY issued_at")
@@ -153,3 +154,17 @@ def test_backfill_uses_run_plus_delay_and_skips_missing_runs(db, tmp_path):
     assert len(rows) == 1
     assert rows[0].available_at - rows[0].issued_at == timedelta(hours=6)
     assert rows[0].availability_basis == "model_run_plus_delay"
+
+
+@needs_db
+def test_backfill_does_not_request_unpublished_runs(db, tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.params["run"])
+        return handler_for()(request)
+
+    collector = _collector(db, tmp_path, httpx.MockTransport(handler))
+    now = datetime(2026, 12, 10, 11, 0, tzinfo=UTC)  # 06 UTC run not published until 12 UTC
+    collector.backfill(datetime(2026, 12, 10).date(), datetime(2026, 12, 13).date(), {"weather"}, now=now)
+    assert calls == ["2026-12-10T00:00"]

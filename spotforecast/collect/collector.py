@@ -251,14 +251,19 @@ class Collector:
             wake = next_run(clock(), self.settings.interval_minutes, 300)
             stop.wait(max((wake - clock()).total_seconds(), 1.0))
 
-    def backfill(self, since: date, until: date, what: set[str]) -> None:
+    def backfill(self, since: date, until: date, what: set[str], now: datetime | None = None) -> None:
         """Fetch history in chunks. Safe to rerun: every write is idempotent."""
         start, end = local_day_start(since), local_day_start(until)
         if "prices" in what:
             for a, b in chunks(start, end, timedelta(days=90)):
                 log.info("prices %s..%s: %d row(s)", a.date(), b.date(), self.fetch_prices(a, b))
         if "weather" in what and self.weather is not None:
-            for run in run_times(start, end, self.settings.weather_backfill_run_hours):
+            # Runs that cannot be published yet are not requested.
+            last_run = latest_available_run(now or datetime.now(UTC), self.settings.weather_publish_delay)
+            runs = run_times(
+                start, min(end, last_run + timedelta(seconds=1)), self.settings.weather_backfill_run_hours
+            )
+            for run in runs:
                 try:
                     count = self.fetch_weather_run(run, live=False)
                 except RunNotAvailableError as exc:
