@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Base images are pinned by tag; Dependabot proposes updates.
-FROM ghcr.io/astral-sh/uv:0.11-python3.12-trixie-slim AS build
+FROM ghcr.io/astral-sh/uv:0.13-python3.12-trixie-slim AS build
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
