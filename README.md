@@ -89,6 +89,22 @@ information that had been published by the decision time.
 Prices are stored without tax in EUR/MWh at their original resolution (60 min before
 1 Oct 2025, 15 min after). Realised Fingrid values are hourly before 13 Jun 2023.
 
+### Backtest
+
+Score the baseline models on the stored FI prices (needs price history, see above):
+
+```sh
+docker compose run --rm collector backtest --since 2025-10-01 --until 2026-11-30
+```
+
+For each decision day at 10:00 Finnish time (before that day's prices are published) the
+models forecast D+1, D+2 and D+3, using only prices public at that moment. The table shows,
+per day offset: how many of the forecast's 3 and 6 cheapest hours fall among the 6 and 12
+actually cheapest (`cheapest_hit_3`, `cheapest_hit_6`), Spearman rank correlation, the
+start error of the cheapest 3-hour block, regret (extra EUR/MWh paid for the 3-hour block
+the forecast picked versus the best one, computed from 15-minute prices where they exist),
+MAE, bias, RMSE, and the regret of always running at 01:00 for comparison.
+
 ### Backups
 
 Database:
