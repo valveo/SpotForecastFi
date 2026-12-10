@@ -7,15 +7,16 @@ Project plan: [PLAN.md](PLAN.md).
 
 ## Status
 
-Phase 0 (forecast archiver) is running, and the phase 1 database (PostgreSQL + Alembic
-schema) starts with the same command. The forecast itself, the API and the Home Assistant
-sensor come in later phases.
+Data collection works: the forecast archiver (phase 0), the database (phase 1) and the
+collector for Fingrid and ENTSO-E data (phase 2). Open-Meteo weather, the forecast itself,
+the API and the Home Assistant sensor come in later phases.
 
 | Service | Role |
 |---|---|
 | `archiver` | Raw archive of Fingrid forecasts (does not need the database) |
 | `db` | PostgreSQL, internal network only, no published port |
 | `migrate` | Applies database migrations on startup, then exits |
+| `collector` | Every 15 min: imports archived forecasts, fetches actual wind, consumption and production from Fingrid and day-ahead prices (FI, SE1, SE3, EE) from ENTSO-E |
 
 ### Why the archiver first?
 
@@ -35,13 +36,17 @@ sooner Fingrid's forecasts can be used as model features.
 
 ## Getting started
 
-You need Docker with Docker Compose and your own Fingrid API key
-(register at https://data.fingrid.fi/instructions).
+You need Docker with Docker Compose and your own API credentials:
+
+- Fingrid API key: register at https://data.fingrid.fi/instructions.
+- ENTSO-E security token: register at https://transparency.entsoe.eu/ and request
+  "Restful API access" by email to transparency@entsoe.eu. This can take a few days; the
+  collector runs without it and skips prices until the token is set.
 
 ```sh
 git clone https://github.com/valveo/SpotForecastFi.git
 cd SpotForecastFi
-cp .env.example .env        # set FINGRID_API_KEY and POSTGRES_PASSWORD
+cp .env.example .env        # set FINGRID_API_KEY, ENTSOE_API_TOKEN and POSTGRES_PASSWORD
 docker compose up -d --build
 docker compose logs -f archiver
 ```
@@ -60,6 +65,19 @@ The archive is stored in the named volume `archive`:
 
 Each file holds the response exactly as received, the fetch time (UTC), the request
 parameters and a SHA-256 checksum. The archive grows by roughly 1–3 MB a day.
+
+### Price and consumption history
+
+The collector only fetches recent data. Fetch history once (safe to rerun, every write is
+idempotent):
+
+```sh
+docker compose run --rm collector backfill --since 2023-01-01
+docker compose run --rm collector backfill --since 2023-01-01 --only prices
+```
+
+Prices are stored without tax in EUR/MWh at their original resolution (60 min before
+1 Oct 2025, 15 min after). Realised Fingrid values are hourly before 13 Jun 2023.
 
 ### Backups
 
@@ -105,6 +123,8 @@ data with its own credentials, and the operator is responsible for each source's
 
 - Fingrid open data: https://data.fingrid.fi/ (CC BY 4.0, attribution "Fingrid").
   Check the terms before sharing the archive with anyone.
+- ENTSO-E Transparency Platform: https://transparency.entsoe.eu/ (see its terms and
+  conditions; attribute "ENTSO-E Transparency Platform").
 
 ## License
 

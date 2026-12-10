@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Base images are pinned by tag; Dependabot proposes updates.
-FROM ghcr.io/astral-sh/uv:0.11-python3.12-trixie-slim AS build
+FROM ghcr.io/astral-sh/uv:0.13-python3.13-trixie-slim AS build
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
@@ -9,13 +9,13 @@ COPY README.md LICENSE NOTICE ./
 COPY spotforecast ./spotforecast
 RUN uv sync --locked --no-dev --no-editable
 
-FROM python:3.12-slim-trixie AS runtime
+FROM python:3.13-slim-trixie AS runtime
 LABEL org.opencontainers.image.source="https://github.com/valveo/SpotForecastFi" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.description="SpotForecastFi: Finnish day-ahead electricity price forecasts"
 RUN groupadd --system --gid 10001 app \
  && useradd --system --uid 10001 --gid app --home-dir /app --shell /usr/sbin/nologin app \
- && mkdir -p /data/archive && chown -R app:app /data
+ && mkdir -p /data/archive /data/raw && chown -R app:app /data
 COPY --from=build --chown=app:app /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 ARCHIVE_DIR=/data/archive
 USER app

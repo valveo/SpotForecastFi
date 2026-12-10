@@ -66,6 +66,22 @@ services:
       start_period: 3m
       retries: 2
 
+  collector:
+    <<: *app
+    command: ["collect"]
+    # Needs the database (internal) and the data sources (external).
+    networks: [internal, external]
+    environment:
+      ARCHIVE_DIR: /data/archive
+      RAW_DIR: /data/raw
+    volumes:
+      - archive:/data/archive:ro
+      - raw:/data/raw
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
 networks:
   # The database is reachable only from this network, which has no internet access.
   internal:
@@ -74,4 +90,5 @@ networks:
 
 volumes:
   archive:
+  raw:
   pgdata:

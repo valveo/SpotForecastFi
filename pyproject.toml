@@ -8,6 +8,7 @@ license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 dependencies = [
     "alembic>=1.14,<2",
+    "defusedxml>=0.7,<1",
     "httpx>=0.28,<1",
     "psycopg[binary]>=3.2,<4",
     "sqlalchemy>=2.0,<3",
