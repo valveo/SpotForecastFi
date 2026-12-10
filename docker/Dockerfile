@@ -9,7 +9,7 @@ COPY README.md LICENSE NOTICE ./
 COPY spotforecast ./spotforecast
 RUN uv sync --locked --no-dev --no-editable
 
-FROM python:3.12-slim-trixie AS runtime
+FROM python:3.13-slim-trixie AS runtime
 LABEL org.opencontainers.image.source="https://github.com/valveo/SpotForecastFi" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.description="SpotForecastFi: Finnish day-ahead electricity price forecasts"
