@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpotForecastFi</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d2330; --muted: #5b6475; --bg: #ffffff; --card: #f4f6f9; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e6e9ef; --muted: #9aa3b5; --bg: #12151b; --card: #1b2029; } }
+  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 16px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .tile { background: var(--card); border-radius: 10px; padding: 12px 14px; }
+  .tile .k { color: var(--muted); font-size: 13px; }
+  .tile .v { font-size: 22px; font-weight: 600; margin-top: 2px; }
+  #chart { width: 100%; height: 420px; }
+  .note { color: var(--muted); font-size: 13px; margin-top: 10px; }
+  .err { color: #c0392b; }
+</style>
+</head>
+<body>
+<main>
+  <h1>SpotForecastFi</h1>
+  <p class="sub">Day-ahead spot price for Finland, without tax (c/kWh). Times in Finnish time.</p>
+  <div class="tiles">
+    <div class="tile"><div class="k">Now</div><div class="v" id="now">–</div></div>
+    <div class="tile"><div class="k">Cheapest 3 h (next 48 h)</div><div class="v" id="cheap">–</div></div>
+    <div class="tile"><div class="k">Forecast</div><div class="v" id="model">–</div></div>
+  </div>
+  <div id="chart" role="img" aria-label="Price chart: confirmed prices solid, forecast dashed with range shaded"></div>
+  <p class="note">Solid: confirmed prices. Dashed: forecast (median) with the P10–P90 range shaded. A forecast is a guide for steering consumption, not a promise.</p>
+  <p class="note err" id="error" hidden></p>
+</main>
+<script src="vendor/echarts.min.js"></script>
+<script>
+const fmtTime = new Intl.DateTimeFormat("fi-FI", { timeZone: "Europe/Helsinki", weekday: "short", hour: "2-digit", minute: "2-digit" });
+const fmt = (v) => v === null || v === undefined ? "–" : v.toFixed(2).replace(".", ",");
+
+async function load() {
+  const [tl, cp, health] = await Promise.all([
+    fetch("api/v1/timeline?hours=72").then((r) => r.json()),
+    fetch("api/v1/cheap-periods?hours=3&within=48&count=1").then((r) => r.json()),
+    fetch("health").then((r) => r.ok ? r.json() : null).catch(() => null),
+  ]);
+  const confirmed = [], forecast = [], low = [], band = [];
+  const now = Date.now();
+  let current = null;
+  for (const p of tl.timeline) {
+    const t = Date.parse(p.start), end = Date.parse(p.end);
+    if (t <= now && now < end) current = p;
+    if (p.state === "confirmed") {
+      confirmed.push([t, p.price_snt_kwh], [end - 1, p.price_snt_kwh]);
+    } else if (p.price_snt_kwh !== null) {
+      forecast.push([t, p.price_snt_kwh], [end - 1, p.price_snt_kwh]);
+      if (p.low_snt_kwh !== null && p.high_snt_kwh !== null) {
+        low.push([t, p.low_snt_kwh], [end - 1, p.low_snt_kwh]);
+        band.push([t, p.high_snt_kwh - p.low_snt_kwh], [end - 1, p.high_snt_kwh - p.low_snt_kwh]);
+      }
+    }
+  }
+  // Join the forecast line to the last confirmed point.
+  if (confirmed.length && forecast.length) forecast.unshift(confirmed[confirmed.length - 1]);
+
+  document.getElementById("now").textContent = current ? `${fmt(current.price_snt_kwh)} c/kWh` : "–";
+  const c = cp.periods[0];
+  document.getElementById("cheap").textContent = c ? `${fmtTime.format(new Date(c.start))} · ${fmt(c.mean_price_snt_kwh)}` : "–";
+  document.getElementById("model").textContent = health && health.active_model ? health.active_model : "none yet";
+
+  const chart = echarts.init(document.getElementById("chart"), window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : null);
+  chart.setOption({
+    backgroundColor: "transparent",
+    grid: { left: 48, right: 16, top: 24, bottom: 48 },
+    tooltip: {
+      trigger: "axis",
+      valueFormatter: (v) => `${fmt(v)} c/kWh`,
+      axisPointer: { type: "line" },
+    },
+    legend: { bottom: 0, data: ["Confirmed", "Forecast"] },
+    xAxis: {
+      type: "time",
+      axisLabel: { formatter: (v) => fmtTime.format(new Date(v)) },
+    },
+    yAxis: { type: "value", name: "c/kWh", axisLabel: { formatter: (v) => fmt(v) } },
+    series: [
+      { name: "Range low", type: "line", data: low, stack: "band", symbol: "none", lineStyle: { opacity: 0 }, tooltip: { show: false } },
+      { name: "Range", type: "line", data: band, stack: "band", symbol: "none", lineStyle: { opacity: 0 }, areaStyle: { color: "#5b8def", opacity: 0.18 }, tooltip: { show: false } },
+      { name: "Confirmed", type: "line", data: confirmed, symbol: "none", lineStyle: { width: 2, color: "#2f6fdf" } },
+      { name: "Forecast", type: "line", data: forecast, symbol: "none", lineStyle: { width: 2, type: "dashed", color: "#2f6fdf" } },
+      { type: "line", markLine: { symbol: "none", silent: true, data: [{ xAxis: now }], lineStyle: { color: "#999" }, label: { formatter: "now" } } },
+    ],
+  });
+  window.addEventListener("resize", () => chart.resize());
+}
+
+load().catch((e) => {
+  const el = document.getElementById("error");
+  el.hidden = false;
+  el.textContent = `Could not load data: ${e}`;
+});
+</script>
+</body>
+</html>

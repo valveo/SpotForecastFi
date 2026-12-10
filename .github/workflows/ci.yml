@@ -82,6 +82,12 @@ jobs:
           docker compose up --no-build --exit-code-from migrate db migrate
           # Running again must be a no-op.
           docker compose up --no-build --exit-code-from migrate db migrate
+          # One forecast run without a model (baseline fallback), then the API answers.
+          docker compose run --rm --no-deps forecaster forecast --once
+          docker compose up -d --no-build --no-deps api
+          for i in $(seq 30); do curl -fsS http://127.0.0.1:8000/health && break; sleep 2; done
+          curl -fsS "http://127.0.0.1:8000/api/v1/timeline?hours=24" > /dev/null
+          curl -fsS http://127.0.0.1:8000/ | grep -q SpotForecastFi
           docker compose down -v
 
       - uses: docker/metadata-action@v5
