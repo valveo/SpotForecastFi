@@ -127,7 +127,7 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     import pandas as pd
 
     from spotforecast.db.session import make_engine
-    from spotforecast.evaluation.backtest import run_backtest, summarise
+    from spotforecast.evaluation.backtest import compare, run_backtest, summarise
     from spotforecast.evaluation.data import load_prices
     from spotforecast.timeutil import to_hourly
 
@@ -138,14 +138,21 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         return 1
     hourly = to_hourly(raw)
     pd.set_option("display.width", 200)
+    all_results = {}
     for name, model in _backtest_models(args, hourly, engine).items():
         results = run_backtest(model, hourly, raw, args.since, args.until)
+        all_results[name] = results
         print(f"\n== {name} ({args.since}..{args.until}) ==")
         print(summarise(results).round(3).to_string())
         if args.csv:
             results.assign(model=name).to_csv(
                 args.csv, mode="a", index=False, header=not Path(args.csv).exists()
             )
+    if len(all_results) > 1:
+        print("\n== all models on the days every model scored (common_days) ==")
+        for name, table in compare(all_results).items():
+            print(f"\n-- {name} --")
+            print(table.round(3).to_string())
     return 0
 
 
@@ -156,7 +163,7 @@ def cmd_train(args: argparse.Namespace) -> int:
 
     from spotforecast.collect.collector import CollectorSettings
     from spotforecast.db.session import make_engine
-    from spotforecast.evaluation.backtest import run_backtest, summarise
+    from spotforecast.evaluation.backtest import compare, run_backtest
     from spotforecast.evaluation.data import load_feature_data, load_prices
     from spotforecast.models.baselines import BASELINES
     from spotforecast.models.weather_model import train, training_rows
@@ -193,8 +200,9 @@ def cmd_train(args: argparse.Namespace) -> int:
     }
     metrics = {}
     pd.set_option("display.width", 200)
-    for name, fc in candidates.items():
-        summary = summarise(run_backtest(fc, hourly, raw, test_first, args.until))
+    results = {name: run_backtest(fc, hourly, raw, test_first, args.until) for name, fc in candidates.items()}
+    # Every candidate is scored on the same days, with its own coverage alongside.
+    for name, summary in compare(results).items():
         metrics[name] = {str(k): v for k, v in summary.round(4).to_dict(orient="index").items()}
         print(f"\n== {name}: locked test {test_first}..{args.until} ==")
         print(summary.round(3).to_string())

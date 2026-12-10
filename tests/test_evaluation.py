@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from spotforecast.evaluation.backtest import decision_times, run_backtest, summarise
+from spotforecast.evaluation.backtest import compare, decision_times, run_backtest, summarise
 from spotforecast.evaluation.metrics import (
     block_cost,
     cheapest_block_start,
@@ -230,3 +230,44 @@ def test_backtest_end_to_end_with_leakage_check():
     perfect = summarise(run_backtest(oracle_that_peeks, prices, raw, first, last))
     assert (perfect["regret3_eur_mwh"].abs() < 1e-9).all()
     assert (perfect["mae_eur_mwh"] < summary["mae_eur_mwh"]).all()
+
+
+def test_backtest_reports_skipped_days_and_compares_on_common_sample():
+    prices = synthetic_prices()
+    raw = raw_from(prices)
+    first, last = date(2026, 10, 1), date(2026, 10, 20)
+    good = partial(same_hour_last_week, prices)
+    hard_days = {date(2026, 10, 10), date(2026, 10, 15)}
+
+    def avoids_hard_days(decision, hours):
+        if hours[0].tz_convert(HELSINKI).date() in hard_days:
+            return pd.Series(dtype=float)
+        out = good(decision, hours)
+        if hours[0].tz_convert(HELSINKI).date() == date(2026, 10, 12):
+            out.iloc[:3] = np.nan  # degraded: three hours missing
+        return out
+
+    full = run_backtest(good, prices, raw, first, last)
+    picky = run_backtest(avoids_hard_days, prices, raw, first, last)
+    statuses = picky.groupby("status").size().to_dict()
+    assert statuses["no_forecast"] == 2 * 3  # two days, each forecast at offsets 1..3
+    assert statuses["partial_forecast"] == 3
+    assert len(picky) == len(full) == 60
+
+    s = summarise(picky)
+    assert (s["eligible"] == 20).all()
+    assert (s["days"] == 17).all()
+    assert s["coverage"].tolist() == pytest.approx([17 / 20] * 3)
+
+    # Missing actuals are not the model's fault: such days are not counted against coverage.
+    gappy = prices.drop(day_hours(date(2026, 10, 18))[:2])
+    s2 = summarise(run_backtest(good, gappy, raw_from(gappy), first, last))
+    assert (s2["no_actuals"] == 1).all()
+    assert s2["coverage"].tolist() == pytest.approx([1.0] * 3)
+
+    both = compare({"full": full, "picky": picky})
+    assert (both["full"]["common_days"] == 17).all()
+    assert (both["picky"]["common_days"] == 17).all()
+    assert (both["full"]["days"] == 20).all()
+    # On the identical days the two models' scores are identical.
+    assert both["full"]["mae_eur_mwh"].tolist() == pytest.approx(both["picky"]["mae_eur_mwh"].tolist())

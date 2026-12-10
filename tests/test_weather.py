@@ -149,9 +149,11 @@ def test_backfill_uses_run_plus_delay_and_skips_missing_runs(db, tmp_path):
         rows = conn.execute(
             text("SELECT issued_at, available_at, availability_basis FROM source_runs ORDER BY issued_at")
         ).all()
-    # Finnish day 10.12 = 09.12 22:00 UTC .. 10.12 22:00 UTC: runs 10.12 00 and 12 UTC.
-    assert calls == ["2026-12-10T00:00", "2026-12-10T12:00"]
-    assert len(rows) == 1
+    # Finnish day 10.12 = 09.12 22:00 UTC .. 10.12 22:00 UTC: runs 10.12 00, 06, 12 and 18 UTC,
+    # the same 6-hourly cycle that live collection uses.
+    assert calls == ["2026-12-10T00:00", "2026-12-10T06:00", "2026-12-10T12:00", "2026-12-10T18:00"]
+    assert len(rows) == 3
+    rows = rows[:1]
     assert rows[0].available_at - rows[0].issued_at == timedelta(hours=6)
     assert rows[0].availability_basis == "model_run_plus_delay"
 
@@ -168,3 +170,54 @@ def test_backfill_does_not_request_unpublished_runs(db, tmp_path):
     now = datetime(2026, 12, 10, 11, 0, tzinfo=UTC)  # 06 UTC run not published until 12 UTC
     collector.backfill(datetime(2026, 12, 10).date(), datetime(2026, 12, 13).date(), {"weather"}, now=now)
     assert calls == ["2026-12-10T00:00"]
+
+
+def echo_handler(seen):
+    """Answers with exactly the requested locations and variables."""
+
+    def handler(request):
+        params = request.url.params
+        seen.append(dict(params))
+        variables = params["hourly"].split(",")
+        n = len(params["latitude"].split(","))
+        item = {
+            "utc_offset_seconds": 0,
+            "hourly_units": {"time": "iso8601", **{v: "x" for v in variables}},
+            "hourly": {
+                "time": ["2026-12-10T00:00", "2026-12-10T01:00"],
+                **{v: [1.0, 2.0] for v in variables},
+            },
+        }
+        return httpx.Response(200, json=[item] * n if n > 1 else item)
+
+    return handler
+
+
+@needs_db
+def test_added_location_or_variable_is_fetched_once(db, tmp_path):
+    from dataclasses import replace
+
+    seen = []
+    transport = httpx.MockTransport(echo_handler(seen))
+    run = datetime(2026, 12, 10, 0, tzinfo=UTC)
+    collector = _collector(db, tmp_path, transport)
+    collector.settings = replace(collector.settings, weather_locations=LOCS[:1], weather_variables=VARS[:1])
+    assert collector.fetch_weather_run(run, live=False) == 2
+    assert collector.fetch_weather_run(run, live=False) == 0  # idempotent
+
+    # Add a location and a variable: only the missing pairs are requested and stored.
+    collector.settings = replace(collector.settings, weather_locations=LOCS, weather_variables=VARS)
+    assert collector.fetch_weather_run(run, live=False) == 6
+    assert seen[-1]["hourly"] == ",".join(VARS)
+    assert collector.fetch_weather_run(run, live=False) == 0
+    assert len(seen) == 2
+    with db.connect() as conn:
+        pairs = conn.execute(
+            text("SELECT area, metric, count(*) FROM input_forecasts GROUP BY 1, 2 ORDER BY 1, 2")
+        ).all()
+    assert [tuple(p) for p in pairs] == [
+        ("helsinki", "shortwave_radiation", 2),
+        ("helsinki", "temperature_2m", 2),
+        ("oulu", "shortwave_radiation", 2),
+        ("oulu", "temperature_2m", 2),
+    ]
