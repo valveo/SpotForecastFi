@@ -8,8 +8,14 @@ Suunnitelma: [PLAN.md](PLAN.md).
 
 ## Tila
 
-Vaihe 0 (ennustearkistoija) on käytössä. Ennuste, API ja Home Assistant -sensori tulevat
-seuraavissa vaiheissa.
+Vaihe 0 (ennustearkistoija) on käytössä, ja vaiheen 1 tietokanta (PostgreSQL + Alembic-skeema)
+käynnistyy samalla komennolla. Ennuste, API ja Home Assistant -sensori tulevat seuraavissa vaiheissa.
+
+| Palvelu | Tehtävä |
+|---|---|
+| `archiver` | Fingridin ennusteiden raaka-arkisto (ei tarvitse tietokantaa) |
+| `db` | PostgreSQL, vain sisäverkossa, ei porttia ulos |
+| `migrate` | Ajaa tietokantamigraatiot käynnistyksessä ja sammuu |
 
 ### Miksi arkistoija ensin?
 
@@ -35,7 +41,7 @@ Tarvitset Dockerin ja Docker Composen sekä oman Fingridin API-avaimen
 ```sh
 git clone https://github.com/valveo/SpotForecastFi.git
 cd SpotForecastFi
-cp .env.example .env        # lisää FINGRID_API_KEY
+cp .env.example .env        # lisää FINGRID_API_KEY ja POSTGRES_PASSWORD
 docker compose up -d --build
 docker compose logs -f archiver
 ```
@@ -56,6 +62,13 @@ Jokainen tiedosto sisältää vastauksen sellaisenaan, hakuajan (UTC), pyynnön 
 ja SHA-256-tarkistussumman. Arkisto kasvaa noin 1–3 Mt vuorokaudessa.
 
 ### Varmuuskopio
+
+Tietokanta:
+
+```sh
+docker compose exec db pg_dump -U spotforecast -Fc spotforecast > spotforecast-$(date +%F).dump
+docker compose exec -T db pg_restore -U spotforecast -d spotforecast --clean < spotforecast-<päivä>.dump
+```
 
 Arkistoa ei voi myöhemmin hakea uudelleen, joten ota siitä varmuuskopio:
 
@@ -79,7 +92,8 @@ Fingridin rajan 10 000 / vrk, ja pitää kyselyjen välillä vähintään 2,1 s.
 
 ```sh
 uv sync
-uv run pytest
+uv run pytest                      # tietokantatestit ohitetaan ilman TEST_DATABASE_URL:ia
+TEST_DATABASE_URL=postgresql+psycopg://postgres:pw@localhost:5432/spot_test uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
 

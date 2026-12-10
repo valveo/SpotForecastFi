@@ -8,31 +8,70 @@ x-logging: &logging
     max-size: "10m"
     max-file: "3"
 
+x-app: &app
+  image: ghcr.io/valveo/spotforecastfi:${SPOTFORECAST_VERSION:-latest}
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  env_file: .env
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  logging: *logging
+
 services:
+  db:
+    image: postgres:18-trixie
+    environment:
+      POSTGRES_USER: spotforecast
+      POSTGRES_DB: spotforecast
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    networks: [internal]
+    restart: unless-stopped
+    shm_size: 128mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spotforecast -d spotforecast"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging: *logging
+
+  migrate:
+    <<: *app
+    command: ["migrate"]
+    networks: [internal]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  # The archiver needs no database, so it keeps collecting even if db is down.
   archiver:
-    image: ghcr.io/valveo/spotforecastfi:${SPOTFORECAST_VERSION:-latest}
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
+    <<: *app
     command: ["archive"]
-    env_file: .env
+    networks: [external]
     environment:
       ARCHIVE_DIR: /data/archive
     volumes:
       - archive:/data/archive
     restart: unless-stopped
-    read_only: true
-    tmpfs:
-      - /tmp
-    security_opt:
-      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "python", "-m", "spotforecast", "healthcheck"]
       interval: 5m
       timeout: 10s
       start_period: 3m
       retries: 2
-    logging: *logging
+
+networks:
+  # The database is reachable only from this network, which has no internet access.
+  internal:
+    internal: true
+  external: {}
 
 volumes:
   archive:
+  pgdata:
