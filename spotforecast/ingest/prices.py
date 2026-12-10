@@ -12,12 +12,14 @@ from spotforecast.db.models import MarketPrice, SourceRun
 from spotforecast.db.session import batches
 
 
-def store_prices(conn: Connection, response: PriceResponse, source: str = "entsoe") -> int:
+def store_prices(
+    conn: Connection, response: PriceResponse, source: str = "entsoe", dataset: str | None = None
+) -> int:
     run_id = conn.execute(
         insert(SourceRun)
         .values(
             source=source,
-            dataset=f"A44:{response.area}",
+            dataset=dataset or f"A44:{response.area}",
             retrieved_at=response.retrieved_at,
             available_at=response.retrieved_at,
             availability_basis="retrieved",

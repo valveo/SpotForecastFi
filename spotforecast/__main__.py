@@ -53,6 +53,7 @@ def cmd_healthcheck(_: argparse.Namespace) -> int:
 
 def _collector():
     from spotforecast.collect.collector import Collector, CollectorSettings
+    from spotforecast.collectors.elering import EleringClient
     from spotforecast.collectors.entsoe import EntsoeClient
     from spotforecast.collectors.openmeteo import SINGLE_RUNS_URL, OpenMeteoClient
     from spotforecast.db.session import make_engine
@@ -63,12 +64,16 @@ def _collector():
     if fingrid is None:
         logging.warning("FINGRID_API_KEY not set: realised Fingrid values are not collected")
     if entsoe is None:
-        logging.warning("ENTSOE_API_TOKEN not set: day-ahead prices are not collected")
+        logging.warning(
+            "ENTSOE_API_TOKEN not set: SE1/SE3 prices and outages are not collected%s",
+            "; FI and EE prices come from Elering" if settings.elering_enabled else "",
+        )
     weather = OpenMeteoClient(
         os.environ.get("OPEN_METEO_BASE_URL") or SINGLE_RUNS_URL,
         api_key=os.environ.get("OPEN_METEO_API_KEY") or None,
     )
-    return Collector(settings, make_engine(), fingrid, entsoe, weather)
+    elering = EleringClient() if settings.elering_enabled else None
+    return Collector(settings, make_engine(), fingrid, entsoe, weather, elering)
 
 
 def cmd_collect(args: argparse.Namespace) -> int:

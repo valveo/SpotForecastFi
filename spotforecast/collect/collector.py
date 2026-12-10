@@ -23,6 +23,9 @@ from sqlalchemy import Engine
 
 from spotforecast.archive import raw_store
 from spotforecast.archive.archiver import next_run
+from spotforecast.collectors.elering import AREAS as ELERING_AREAS
+from spotforecast.collectors.elering import EleringClient, EleringError
+from spotforecast.collectors.elering import format_time as elering_time
 from spotforecast.collectors.entsoe import AREAS, EntsoeClient, EntsoeError, format_period
 from spotforecast.collectors.entsoe_outages import parse_response as parse_outages
 from spotforecast.collectors.fingrid import FingridClient, FingridError
@@ -70,6 +73,8 @@ class CollectorSettings:
     outage_areas: tuple[str, ...] = ("FI",)
     outage_interval_minutes: int = 60
     outage_lookahead_days: int = 60
+    # Fallback and history source for FI (and EE) prices; ENTSO-E stays primary.
+    elering_enabled: bool = True
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> CollectorSettings:
@@ -114,6 +119,7 @@ class CollectorSettings:
             weather_locations=locations,
             weather_publish_delay=timedelta(hours=env_int(env, "WEATHER_PUBLISH_DELAY_HOURS", 6, minimum=1)),
             outage_areas=outage_areas,
+            elering_enabled=env.get("ELERING_ENABLED", "true").strip().lower() not in ("0", "false", "no"),
         )
 
 
@@ -143,12 +149,14 @@ class Collector:
         fingrid: FingridClient | None,
         entsoe: EntsoeClient | None,
         weather: OpenMeteoClient | None = None,
+        elering: EleringClient | None = None,
     ) -> None:
         self.settings = settings
         self.engine = engine
         self.fingrid = fingrid
         self.entsoe = entsoe
         self.weather = weather if settings.weather_enabled else None
+        self.elering = elering if settings.elering_enabled else None
         self._last_outage_fetch: datetime | None = None
 
     def import_archive(self) -> int:
@@ -199,6 +207,35 @@ class Collector:
             )
             with self.engine.begin() as conn:
                 total += store_prices(conn, response)
+        return total
+
+    def fetch_elering_prices(self, start: datetime, end: datetime) -> int:
+        """FI and EE prices from Elering; stored as source 'elering' next to ENTSO-E's."""
+        if self.elering is None:
+            return 0
+        areas = tuple(a for a in self.settings.price_areas if a in ELERING_AREAS)
+        if not areas:
+            return 0
+        try:
+            body, responses = self.elering.day_ahead_prices(start, end, areas)
+        except (EleringError, ValueError) as exc:
+            log.error("Elering prices failed: %s", exc)
+            return 0
+        retrieved_at = responses[0].retrieved_at
+        raw_store.write_raw(
+            self.settings.raw_dir,
+            source="elering",
+            dataset="nps-price",
+            stamp_at=retrieved_at,
+            retrieved_at=retrieved_at,
+            request={"start": elering_time(start), "end": elering_time(end)},
+            status_code=200,
+            body=body,
+        )
+        total = 0
+        with self.engine.begin() as conn:
+            for response in responses:
+                total += store_prices(conn, response, source="elering", dataset=f"nps-price:{response.area}")
         return total
 
     def fetch_outages(self, start: datetime, end: datetime) -> int:
@@ -296,6 +333,7 @@ class Collector:
                 ),
             ),
             ("prices", lambda: self.fetch_prices(*price_window(now))),
+            ("prices (Elering)", lambda: self.fetch_elering_prices(*price_window(now))),
             ("weather", lambda: self.fetch_latest_weather(now)),
             ("outages", lambda: self.fetch_outages_if_due(now)),
         ]
@@ -324,6 +362,9 @@ class Collector:
         if "prices" in what:
             for a, b in chunks(start, end, timedelta(days=90)):
                 log.info("prices %s..%s: %d row(s)", a.date(), b.date(), self.fetch_prices(a, b))
+            for a, b in chunks(start, end, timedelta(days=360)):
+                count = self.fetch_elering_prices(a, b)
+                log.info("prices (Elering) %s..%s: %d row(s)", a.date(), b.date(), count)
         if "weather" in what and self.weather is not None:
             # Runs that cannot be published yet are not requested.
             last_run = latest_available_run(now or datetime.now(UTC), self.settings.weather_publish_delay)
