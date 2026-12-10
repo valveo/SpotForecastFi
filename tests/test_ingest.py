@@ -175,3 +175,78 @@ def test_large_observation_and_price_upserts_are_batched(db):
     with db.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM observations")).scalar() == n
         assert conn.execute(text("SELECT count(*) FROM market_prices")).scalar() == n
+
+
+@needs_db
+def test_cycle_results_status_file_and_health(db, tmp_path):
+    from spotforecast.archive import raw_store
+    from spotforecast.collect.collector import is_healthy
+
+    raw = tmp_path / "raw"
+
+    def entsoe_failing(request):
+        return httpx.Response(503, content=b"down")
+
+    entsoe = EntsoeClient("tok", transport=httpx.MockTransport(entsoe_failing), sleep=lambda s: None)
+    settings = CollectorSettings(
+        fingrid_api_key="k",
+        entsoe_token="tok",
+        archive_dir=tmp_path / "a",
+        raw_dir=raw,
+        weather_enabled=False,
+    )
+    with fingrid_client() as fg:
+        results = Collector(settings, db, fg, entsoe).run_cycle(NOW)
+    assert results["observations"].status == "ok"
+    assert results["prices"].status == "failed"
+    assert "503" in results["prices"].error or "HTTP" in results["prices"].error
+    assert results["weather"].status == "disabled"
+
+    status = raw_store.read_status(raw)
+    assert status["sources"]["observations"]["last_success"] == NOW.isoformat()
+    assert "last_success" not in status["sources"]["prices"]
+    ok, reason = is_healthy(status, NOW + timedelta(minutes=5))
+    assert ok and reason.startswith("degraded") and "prices" in reason and "weather" not in reason
+    # Cycle too old: unhealthy.
+    assert not is_healthy(status, NOW + timedelta(hours=1))[0]
+    assert not is_healthy({}, NOW)[0]
+
+    # Everything enabled failing: unhealthy even with a fresh cycle.
+    def fingrid_down(request):
+        return httpx.Response(503)
+
+    later = NOW + timedelta(hours=3)
+    with FingridClient("k", transport=httpx.MockTransport(fingrid_down), sleep=lambda s: None) as fg:
+        Collector(settings, db, fg, entsoe).run_cycle(later)
+    status = raw_store.read_status(raw)
+    status["sources"].pop("archive import")
+    assert not is_healthy(status, later)[0]
+
+
+def test_once_and_backfill_exit_codes(monkeypatch):
+    from spotforecast import __main__ as cli
+    from spotforecast.collect.collector import StepResult
+
+    class Fake:
+        def __init__(self, results, failures):
+            self.results, self.failures = results, failures
+
+        def run_cycle(self, now):
+            return self.results
+
+        def backfill(self, *a, **k):
+            return self.failures
+
+    def run(fake, *argv):
+        monkeypatch.setattr(cli, "_collector", lambda: fake)
+        monkeypatch.setattr(cli, "_setup_logging", lambda: None)
+        return cli.main(list(argv))
+
+    ok = {"prices": StepResult("ok", 3), "weather": StepResult("disabled")}
+    assert run(Fake(ok, []), "collect", "--once") == 0
+    partial = {**ok, "observations": StepResult("failed", 1, "dataset 124: HTTP 503")}
+    assert run(Fake(partial, []), "collect", "--once") == 1
+    assert run(Fake(ok, []), "backfill", "--since", "2026-01-01") == 0
+    assert (
+        run(Fake(ok, ["prices 2026-01-01..2026-03-31: HTTP 503"]), "backfill", "--since", "2026-01-01") == 1
+    )

@@ -19,7 +19,7 @@ from spotforecast.config import ArchiverSettings, ConfigError
 
 def _setup_logging() -> None:
     logging.basicConfig(
-        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        level=(os.environ.get("LOG_LEVEL", "").strip() or "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     # httpx logs full request URLs at INFO; keep it quiet.
@@ -43,7 +43,14 @@ def cmd_archive(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_healthcheck(_: argparse.Namespace) -> int:
+def cmd_healthcheck(args: argparse.Namespace) -> int:
+    if args.collector:
+        from spotforecast.collect.collector import is_healthy
+
+        raw = Path(os.environ.get("RAW_DIR", "/data/raw"))
+        ok, reason = is_healthy(raw_store.read_status(raw), datetime.now(UTC))
+        print(reason)
+        return 0 if ok else 1
     root = Path(os.environ.get("ARCHIVE_DIR", "/data/archive"))
     interval = int(os.environ.get("ARCHIVE_INTERVAL_MINUTES", "15") or 15)
     ok, reason = archiver.is_healthy(raw_store.read_status(root), datetime.now(UTC), interval)
@@ -78,8 +85,12 @@ def cmd_collect(args: argparse.Namespace) -> int:
         logging.error("%s", exc)
         return 2
     if args.once:
-        collector.run_cycle(datetime.now(UTC))
-        return 0
+        results = collector.run_cycle(datetime.now(UTC))
+        failed = [name for name, r in results.items() if r.status == "failed"]
+        for name, r in results.items():
+            print(f"{name}: {r.status}, {r.rows} row(s)" + (f" ({r.error})" if r.error else ""))
+        # Disabled sources (no key configured) are not failures.
+        return 1 if failed else 0
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
@@ -95,7 +106,12 @@ def cmd_backfill(args: argparse.Namespace) -> int:
         return 2
     what = {args.only} if args.only else {"prices", "observations", "weather", "outages"}
     until = args.until or (datetime.now(UTC).date() + timedelta(days=2))
-    collector.backfill(args.since, until, what)
+    failures = collector.backfill(args.since, until, what)
+    if failures:
+        logging.error("backfill incomplete, %d failure(s); rerun to fetch the rest:", len(failures))
+        for failure in failures:
+            logging.error("  %s", failure)
+        return 1
     return 0
 
 
@@ -259,10 +275,14 @@ def cmd_api(_: argparse.Namespace) -> int:
 
 
 def cmd_migrate(args: argparse.Namespace) -> int:
-    from spotforecast.db.session import upgrade
+    from spotforecast.db.session import API_ROLE, ensure_api_role, make_engine, upgrade
 
     upgrade(args.revision)
     logging.info("database schema at %s", args.revision)
+    password = os.environ.get("API_DB_PASSWORD", "").strip()
+    if password:
+        ensure_api_role(make_engine(), password)
+        logging.info("API role %s is up to date", API_ROLE)
     return 0
 
 
@@ -273,7 +293,8 @@ def main(argv: list[str] | None = None) -> int:
     p_archive = sub.add_parser("archive", help="snapshot Fingrid forecasts to disk (phase 0)")
     p_archive.add_argument("--once", action="store_true", help="run one cycle and exit")
     p_archive.set_defaults(func=cmd_archive)
-    p_health = sub.add_parser("healthcheck", help="exit 0 if the archiver is fresh")
+    p_health = sub.add_parser("healthcheck", help="exit 0 if the archiver (or --collector) is fresh")
+    p_health.add_argument("--collector", action="store_true", help="check the collector instead")
     p_health.set_defaults(func=cmd_healthcheck)
     p_collect = sub.add_parser("collect", help="collect current data into the database (phase 2)")
     p_collect.add_argument("--once", action="store_true", help="run one cycle and exit")

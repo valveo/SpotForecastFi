@@ -52,7 +52,8 @@ class ArchiverSettings:
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> ArchiverSettings:
-        env = dict(os.environ if env is None else env)
+        # An empty value (e.g. ${VAR:-} in docker-compose.yml) means "not set".
+        env = {k: v for k, v in (os.environ if env is None else env).items() if v.strip()}
         key = env.get("FINGRID_API_KEY", "").strip()
         if not key:
             raise ConfigError("FINGRID_API_KEY is not set; copy .env.example to .env and add your key")

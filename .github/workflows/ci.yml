@@ -78,7 +78,8 @@ jobs:
         env:
           SPOTFORECAST_VERSION: ci
         run: |
-          printf 'POSTGRES_PASSWORD=%s\nFINGRID_API_KEY=dummy\n' "$(openssl rand -hex 16)" > .env
+          printf 'POSTGRES_PASSWORD=%s\nAPI_DB_PASSWORD=%s\nFINGRID_API_KEY=dummy\n' \
+            "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" > .env
           docker compose up --no-build --exit-code-from migrate db migrate
           # Running again must be a no-op.
           docker compose up --no-build --exit-code-from migrate db migrate
@@ -96,6 +97,10 @@ jobs:
         id: meta
         with:
           images: ghcr.io/${{ github.repository_owner }}/spotforecastfi
+          # latest goes only to release tags (vX.Y.Z, not pre-releases): it is the
+          # default tag in docker-compose.yml. main publishes edge.
+          flavor: |
+            latest=auto
           tags: |
             type=ref,event=pr
             type=edge,branch=main
