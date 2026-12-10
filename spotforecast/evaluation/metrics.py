@@ -67,11 +67,21 @@ def block_cost(actual_raw: pd.DataFrame, start: pd.Timestamp, hours: int) -> flo
     end = start + pd.Timedelta(hours=hours)
     vf = pd.to_datetime(actual_raw["valid_from"], utc=True)
     vt = pd.to_datetime(actual_raw["valid_to"], utc=True)
-    overlap = (np.minimum(vt, end) - np.maximum(vf, start)).dt.total_seconds().clip(lower=0)
-    covered = overlap.sum()
-    if covered < hours * 3600 - 1e-6:
-        raise ValueError("actual prices do not cover the block")
-    return float((overlap * actual_raw["price"].astype(float)).sum() / covered)
+    inside = (vt > start) & (vf < end)
+    vf, vt, price = vf[inside], vt[inside], actual_raw["price"][inside].astype(float)
+    order = vf.argsort(kind="stable")
+    vf, vt, price = vf.iloc[order], vt.iloc[order], price.iloc[order]
+    # The block must be covered exactly once: summed duration alone would accept a
+    # duplicated quarter in place of a missing one.
+    if (
+        vf.empty
+        or vf.iloc[0] > start
+        or vt.iloc[-1] < end
+        or not (vf.iloc[1:].to_numpy() == vt.iloc[:-1].to_numpy()).all()
+    ):
+        raise ValueError("actual prices do not cover the block exactly once")
+    overlap = (np.minimum(vt, end) - np.maximum(vf, start)).dt.total_seconds()
+    return float((overlap * price).sum() / overlap.sum())
 
 
 def regret(forecast: pd.Series, actual_raw: pd.DataFrame, hours: int = 3) -> float:

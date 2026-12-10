@@ -14,7 +14,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -64,7 +64,9 @@ class CollectorSettings:
     weather_variables: tuple[str, ...] = DEFAULT_VARIABLES
     weather_locations: tuple[Location, ...] = DEFAULT_LOCATIONS
     weather_publish_delay: timedelta = timedelta(hours=6)
-    weather_backfill_run_hours: tuple[int, ...] = (0, 12)
+    # The same 6-hourly cycle as live collection (latest_available_run), so a
+    # backtest sees the same runs production would have used.
+    weather_backfill_run_hours: tuple[int, ...] = (0, 6, 12, 18)
     outage_areas: tuple[str, ...] = ("FI",)
     outage_interval_minutes: int = 60
     outage_lookahead_days: int = 60
@@ -249,9 +251,18 @@ class Collector:
             return 0
         s = self.settings
         with self.engine.connect() as conn:
-            if weather_ingest.has_run(conn, s.weather_model, run):
-                return 0
-        response = self.weather.run(run, s.weather_locations, s.weather_variables, s.weather_model)
+            missing = weather_ingest.missing_pairs(
+                conn, s.weather_model, run, (loc.name for loc in s.weather_locations), s.weather_variables
+            )
+        if not missing:
+            return 0
+        # Request only what is missing, e.g. a location added after the run was first fetched.
+        locations = tuple(loc for loc in s.weather_locations if any(loc.name == m[0] for m in missing))
+        variables = tuple(v for v in s.weather_variables if any(v == m[1] for m in missing))
+        response = self.weather.run(run, locations, variables, s.weather_model)
+        response = replace(
+            response, values=[v for v in response.values if (v.location, v.variable) in missing]
+        )
         raw_store.write_raw(
             s.raw_dir,
             source="open-meteo",

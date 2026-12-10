@@ -42,3 +42,14 @@ def upgrade(revision: str = "head", url: str | None = None) -> None:
     from alembic import command
 
     command.upgrade(alembic_config(url), revision)
+
+
+# PostgreSQL allows at most 65 535 bind parameters in one statement. A
+# multi-row INSERT ... VALUES uses one per column per row, so bulk upserts are
+# sent in batches well below that limit.
+UPSERT_BATCH_ROWS = 1000
+
+
+def batches(rows: list, size: int = UPSERT_BATCH_ROWS):
+    for i in range(0, len(rows), size):
+        yield rows[i : i + size]
