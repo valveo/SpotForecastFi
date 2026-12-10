@@ -141,3 +141,37 @@ def test_collector_cycle_end_to_end(db, tmp_path):
     assert areas == ["EE", "FI", "SE1", "SE3"]
     assert list(raw.glob("entsoe/*/*/*.json.gz"))
     assert all(b"tok" not in gzip.decompress(p.read_bytes()) for p in raw.rglob("*.gz"))
+
+
+@needs_db
+def test_large_observation_and_price_upserts_are_batched(db):
+    """180 days of quarter-hours would exceed PostgreSQL's 65 535 bind parameters in one INSERT."""
+    import json
+
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    n = 180 * 96
+    rows = [
+        {
+            "datasetId": 124,
+            "startTime": (t0 + timedelta(minutes=15 * i)).isoformat(),
+            "endTime": (t0 + timedelta(minutes=15 * (i + 1))).isoformat(),
+            "value": float(i),
+        }
+        for i in range(n)
+    ]
+    body = json.dumps({"data": rows}).encode()
+    points = [
+        PricePoint("FI", t0 + timedelta(minutes=15 * i), t0 + timedelta(minutes=15 * (i + 1)), 1.0)
+        for i in range(n)
+    ]
+    with db.begin() as conn:
+        assert (
+            fingrid_ingest.store_observations(
+                conn, DATASETS[124], [FingridPage(124, "u", {}, 200, body, NOW)]
+            )
+            == n
+        )
+        assert store_prices(conn, PriceResponse("FI", b"<x/>", NOW, points)) == n
+    with db.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM observations")).scalar() == n
+        assert conn.execute(text("SELECT count(*) FROM market_prices")).scalar() == n

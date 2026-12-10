@@ -25,6 +25,7 @@ from spotforecast.archive import raw_store
 from spotforecast.collectors.fingrid import FingridPage
 from spotforecast.collectors.fingrid_datasets import DATASETS, FingridDataset
 from spotforecast.db.models import InputForecast, Observation, SourceRun
+from spotforecast.db.session import batches
 
 log = logging.getLogger(__name__)
 
@@ -174,30 +175,31 @@ def store_observations(conn: Connection, dataset: FingridDataset, pages: list[Fi
     rows = list({(r.valid_from, r.valid_to): r for r in rows}.values())
     if not rows:
         return 0
-    stmt = insert(Observation).values(
-        [
-            {
-                "source": "fingrid",
-                "metric": dataset.metric,
-                "area": AREA,
-                "valid_from": r.valid_from,
-                "valid_to": r.valid_to,
-                "value": r.value,
-                "unit": dataset.unit,
-                "received_at": received_at,
-                "run_id": run_id,
-            }
-            for r in rows
-        ]
-    )
-    stmt = stmt.on_conflict_do_update(
-        constraint="uq_observations_key",
-        set_={
-            "value": stmt.excluded.value,
-            "received_at": stmt.excluded.received_at,
-            "run_id": stmt.excluded.run_id,
-        },
-        where=Observation.value.is_distinct_from(stmt.excluded.value),
-    )
-    conn.execute(stmt)
+    values = [
+        {
+            "source": "fingrid",
+            "metric": dataset.metric,
+            "area": AREA,
+            "valid_from": r.valid_from,
+            "valid_to": r.valid_to,
+            "value": r.value,
+            "unit": dataset.unit,
+            "received_at": received_at,
+            "run_id": run_id,
+        }
+        for r in rows
+    ]
+    # Batches stay in the caller's transaction, so a failure still rolls back everything.
+    for batch in batches(values):
+        stmt = insert(Observation).values(batch)
+        stmt = stmt.on_conflict_do_update(
+            constraint="uq_observations_key",
+            set_={
+                "value": stmt.excluded.value,
+                "received_at": stmt.excluded.received_at,
+                "run_id": stmt.excluded.run_id,
+            },
+            where=Observation.value.is_distinct_from(stmt.excluded.value),
+        )
+        conn.execute(stmt)
     return len(rows)

@@ -14,7 +14,7 @@ from datetime import date, datetime, time, timedelta
 import pandas as pd
 
 from spotforecast.evaluation.metrics import fixed_block_regret, score_day
-from spotforecast.timeutil import HELSINKI, UTC, day_hours, last_known_day
+from spotforecast.timeutil import HELSINKI, UTC, canonical_intervals, day_hours, last_known_day
 
 Model = Callable[[pd.Timestamp, pd.DatetimeIndex], pd.Series]
 
@@ -43,10 +43,8 @@ def run_backtest(
     original resolution with valid_from, valid_to, price (for costs).
     offset is counted from the decision day, so D+1 is tomorrow.
     """
-    raw = raw.assign(
-        valid_from=pd.to_datetime(raw["valid_from"], utc=True),
-        valid_to=pd.to_datetime(raw["valid_to"], utc=True),
-    )
+    # Same exact-coverage rule as the hourly series: ambiguous hours are dropped.
+    raw = canonical_intervals(raw)
     rows = []
     for decision in decision_times(first, last, decision_at):
         known_until = last_known_day(decision)
