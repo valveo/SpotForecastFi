@@ -179,6 +179,29 @@ class EntsoeClient:
             raise EntsoeError(f"ENTSO-E answered HTTP {response.status_code}")
         raise AssertionError("unreachable")
 
+    def generation_unavailability(
+        self, area: str, start: datetime, end: datetime, doc_status: str | None = None
+    ) -> list[tuple[bytes, datetime]]:
+        """Raw A80 responses for one area, paging with offset. Each item is (body, retrieved_at)."""
+        from spotforecast.collectors.entsoe_outages import MAX_OFFSET, PAGE_SIZE, document_count
+
+        pages: list[tuple[bytes, datetime]] = []
+        for offset in range(0, MAX_OFFSET + 1, PAGE_SIZE):
+            params = {
+                "documentType": "A80",
+                "biddingZone_Domain": AREAS[area],
+                "periodStart": format_period(start),
+                "periodEnd": format_period(end),
+                "offset": str(offset),
+            }
+            if doc_status:
+                params["docStatus"] = doc_status
+            response = self._get(params)
+            pages.append((response.content, self._now()))
+            if document_count(response.content) < PAGE_SIZE:
+                return pages
+        raise EntsoeError(f"more than {MAX_OFFSET + PAGE_SIZE} outage documents, narrow the window")
+
     def day_ahead_prices(self, area: str, start: datetime, end: datetime) -> PriceResponse:
         eic = AREAS[area]
         response = self._get(

@@ -93,7 +93,7 @@ def cmd_backfill(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         logging.error("%s", exc)
         return 2
-    what = {args.only} if args.only else {"prices", "observations", "weather"}
+    what = {args.only} if args.only else {"prices", "observations", "weather", "outages"}
     until = args.until or (datetime.now(UTC).date() + timedelta(days=2))
     collector.backfill(args.since, until, what)
     return 0
@@ -122,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     p_backfill = sub.add_parser("backfill", help="fetch history into the database")
     p_backfill.add_argument("--since", type=date.fromisoformat, required=True, help="first day, YYYY-MM-DD")
     p_backfill.add_argument("--until", type=date.fromisoformat, help="day after the last, default D+2")
-    p_backfill.add_argument("--only", choices=["prices", "observations", "weather"])
+    p_backfill.add_argument("--only", choices=["prices", "observations", "weather", "outages"])
     p_backfill.set_defaults(func=cmd_backfill)
     p_migrate = sub.add_parser("migrate", help="apply database migrations")
     p_migrate.add_argument("revision", nargs="?", default="head")

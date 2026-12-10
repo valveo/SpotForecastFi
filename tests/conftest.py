@@ -10,7 +10,7 @@ DB_URL = os.environ.get("TEST_DATABASE_URL")
 needs_db = pytest.mark.skipif(not DB_URL, reason="TEST_DATABASE_URL not set")
 
 TABLES = (
-    "evaluation, price_forecasts, model_versions, input_forecasts, observations, "
+    "generation_outage_periods, generation_outages, evaluation, price_forecasts, model_versions, input_forecasts, observations, "
     "market_prices, tariff_profiles, source_runs"
 )
 

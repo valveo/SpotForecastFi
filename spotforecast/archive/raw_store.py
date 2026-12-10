@@ -7,6 +7,7 @@ Files are written atomically, so a crash never leaves a half written file.
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import json
@@ -52,11 +53,18 @@ def write_raw(
     retrieved_at: datetime,
     request: dict,
     status_code: int,
-    body: bytes,
+    body: bytes | None = None,
+    body_bytes: bytes | None = None,
     page_number: int = 1,
     extra: dict | None = None,
 ) -> Path:
-    """Write one raw response. Never put secrets (tokens, keys) into request."""
+    """Write one raw response. Never put secrets (tokens, keys) into request.
+
+    body is UTF-8 text; body_bytes is binary (e.g. ZIP) and is stored base64 encoded.
+    """
+    if (body is None) == (body_bytes is None):
+        raise ValueError("give exactly one of body and body_bytes")
+    raw = body if body is not None else body_bytes
     envelope = {
         "schema": ENVELOPE_SCHEMA,
         "source": source,
@@ -65,9 +73,12 @@ def write_raw(
         "retrieved_at": retrieved_at.astimezone(UTC).isoformat(),
         "request": request,
         "status_code": status_code,
-        "body_sha256": hashlib.sha256(body).hexdigest(),
-        "body": body.decode("utf-8"),
+        "body_sha256": hashlib.sha256(raw).hexdigest(),
     }
+    if body is not None:
+        envelope["body"] = body.decode("utf-8")
+    else:
+        envelope["body_base64"] = base64.b64encode(raw).decode("ascii")
     path = snapshot_path(root, source, dataset, stamp_at, page_number)
     _atomic_write_gzip(path, json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
     return path
@@ -76,7 +87,11 @@ def write_raw(
 def read_envelope(path: Path) -> dict:
     with gzip.open(path, "rb") as fh:
         envelope = json.loads(fh.read())
-    digest = hashlib.sha256(envelope["body"].encode("utf-8")).hexdigest()
+    if "body_base64" in envelope:
+        raw = base64.b64decode(envelope["body_base64"])
+    else:
+        raw = envelope["body"].encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
     if digest != envelope["body_sha256"]:
         raise ValueError(f"checksum mismatch in {path}")
     return envelope
