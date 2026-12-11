@@ -31,7 +31,7 @@ jobs:
     env:
       TEST_DATABASE_URL: postgresql+psycopg://postgres:test@localhost:5432/spot_test
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python }}
@@ -46,16 +46,63 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       # vue-tsc type check, then the production build.
       - run: npm run build
       - run: npm test
+
+  arm64:
+    # Native arm64 (e.g. Raspberry Pi 5 class hosts): tests, image and compose smoke
+    # test, with peak memory reported in the job log and summary.
+    needs: [test, frontend]
+    runs-on: ubuntu-24.04-arm
+    services:
+      postgres:
+        image: postgres:18-trixie
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: spot_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://postgres:test@localhost:5432/spot_test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      - name: Tests (peak memory of the model training tests reported)
+        run: |
+          uv run pytest -q
+          test -x /usr/bin/time || sudo apt-get install -y -qq time
+          /usr/bin/time -f "%M" -o rss.txt uv run pytest -q tests/test_weather_model.py
+          echo "Peak RSS, model training tests ($(uname -m)): $(( $(cat rss.txt) / 1024 )) MiB" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image natively (arm64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          load: true
+          tags: |
+            spotforecastfi:ci
+            ghcr.io/valveo/spotforecastfi:ci
+          cache-from: type=gha,scope=arm64
+          cache-to: type=gha,mode=max,scope=arm64
+      - name: Smoke tests (image, compose, memory)
+        shell: bash  # with pipefail, so a failing script is not hidden by tee
+        run: |
+          scripts/ci-smoke.sh | tee smoke.log
+          sed -n '/== memory/,$p' smoke.log >> "$GITHUB_STEP_SUMMARY"
 
   image:
     needs: [test, frontend]
@@ -64,9 +111,9 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: Build for local smoke test (amd64)
         uses: docker/build-push-action@v7
@@ -80,39 +127,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke test
+      - name: Smoke tests (image, compose, memory)
+        shell: bash  # with pipefail, so a failing script is not hidden by tee
         run: |
-          docker run --rm spotforecastfi:ci --version
-          # LightGBM must load (needs libgomp in the image).
-          docker run --rm --entrypoint python spotforecastfi:ci -c "import lightgbm; print(lightgbm.__version__)"
-          test "$(docker run --rm --entrypoint id spotforecastfi:ci -u)" != "0"
-          # No API key: the archiver must refuse to start with a clear error.
-          if docker run --rm spotforecastfi:ci archive --once; then exit 1; fi
-          # No completed cycle yet: healthcheck must report unhealthy.
-          if docker run --rm spotforecastfi:ci healthcheck; then exit 1; fi
-
-      - name: Compose smoke test (database + migrations on a clean host)
-        env:
-          SPOTFORECAST_VERSION: ci
-        run: |
-          printf 'POSTGRES_PASSWORD=%s\nAPI_DB_PASSWORD=%s\nFINGRID_API_KEY=dummy\n' \
-            "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" > .env
-          docker compose up --no-build --exit-code-from migrate db migrate
-          # Running again must be a no-op.
-          docker compose up --no-build --exit-code-from migrate db migrate
-          # One forecast run without a model (baseline fallback), then the API answers.
-          # (--exit-code-from stopped the database above, so start it again.)
-          docker compose up -d --wait --no-build db
-          docker compose run --rm --no-deps forecaster forecast --once
-          docker compose up -d --no-build --no-deps api
-          for i in $(seq 30); do curl -fsS http://127.0.0.1:8000/health && break; sleep 2; done
-          curl -fsS "http://127.0.0.1:8000/api/v1/timeline?hours=24" > /dev/null
-          curl -fsS http://127.0.0.1:8000/ | grep -q SpotForecastFi
-          # The built web UI is in the image: its script asset must be served.
-          asset=$(curl -fsS http://127.0.0.1:8000/ | grep -o 'assets/index-[^"]*\.js' | head -1)
-          test -n "$asset" && curl -fsS "http://127.0.0.1:8000/$asset" > /dev/null
-          for p in metrics status outages "production/forecast"; do curl -fsS "http://127.0.0.1:8000/api/v1/$p" > /dev/null; done
-          docker compose down -v
+          scripts/ci-smoke.sh | tee smoke.log
+          sed -n '/== memory/,$p' smoke.log >> "$GITHUB_STEP_SUMMARY"
 
       - uses: docker/metadata-action@v6
         id: meta

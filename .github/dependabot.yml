@@ -6,12 +6,24 @@ updates:
   - package-ecosystem: docker
     directory: /docker
     schedule: {interval: monthly}
+    ignore:
+      # Only even-numbered Node.js majors become LTS; move between LTS majors by hand.
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: uv
     directory: /
     schedule: {interval: monthly}
   - package-ecosystem: npm
     directory: /frontend
     schedule: {interval: monthly}
+    ignore:
+      # TypeScript 7 (the Go port) has no lib/tsc entry point, which vue-tsc needs.
+      # Revisit when vue-tsc supports it.
+      - dependency-name: typescript
+        versions: [">=7"]
+      # Types follow the Node.js LTS major used to build (see docker/Dockerfile).
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       # One monthly PR for the web UI's build tools instead of one per package.
       frontend:

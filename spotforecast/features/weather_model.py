@@ -157,7 +157,7 @@ def build_features(data: FeatureData, decision: pd.Timestamp, hours: pd.Datetime
     cal = pd.DataFrame(
         {
             "hour_local": local.hour,
-            "weekday": local.weekday,
+            "weekday": local.day_of_week,
             "month": local.month,
             "is_holiday": [int(d in _FI_HOLIDAYS) for d in local.date],
             "day_offset": [(d - decision_day).days for d in local.date],
