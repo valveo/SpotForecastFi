@@ -11,6 +11,8 @@ from spotforecast.timeutil import known_cutoff, same_local_time_weeks_before
 
 
 def known_prices(prices: pd.Series, decision_time: pd.Timestamp) -> pd.Series:
+    if prices.empty:  # e.g. an area with no data at all (no datetime index to compare)
+        return prices
     return prices[prices.index < known_cutoff(decision_time)]
 
 

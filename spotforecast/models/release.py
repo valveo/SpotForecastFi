@@ -1,10 +1,11 @@
 """Prebuilt model releases: packaging, signature checks and safe installation.
 
 A release asset is `spotforecast-model-<feature schema>-<cutoff>-<sha12>.tar.gz` holding
-exactly `model.txt` (LightGBM's text format) and `manifest.json`, next to a Sigstore
+`model.txt` (LightGBM's text format), `manifest.json` and, for quantile models,
+`model_p10.txt` and `model_p90.txt`, next to a Sigstore
 bundle `<asset>.sigstore.json` made by the repository's model-release workflow (Cosign,
 keyless, GitHub OIDC). Installing checks the bundle against that workflow's identity,
-unpacks only the two expected regular files, loads the model (which checks the SHA-256
+unpacks only those expected regular files, loads the model (which checks the SHA-256
 and the feature schema) and only then moves it into place with one rename.
 """
 
@@ -20,7 +21,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from spotforecast.features.weather_model import FEATURE_SCHEMA
-from spotforecast.models.weather_model import MANIFEST_FILE, MODEL_FILE, ModelError, WeatherModel
+from spotforecast.models.weather_model import (
+    MANIFEST_FILE,
+    MODEL_FILE,
+    QUANTILE_FILES,
+    ModelError,
+    WeatherModel,
+)
 
 log = logging.getLogger(__name__)
 
@@ -29,7 +36,8 @@ ASSET_SUFFIX = ".tar.gz"
 BUNDLE_SUFFIX = ".sigstore.json"
 RELEASE_INFO = "release.json"
 RELEASE_DIR_PREFIX = "release-"
-MEMBERS = (MODEL_FILE, MANIFEST_FILE)
+MEMBERS = (MODEL_FILE, MANIFEST_FILE)  # required
+OPTIONAL_MEMBERS = tuple(QUANTILE_FILES.values())
 MAX_MEMBER_BYTES = 64 * 1024 * 1024
 GITHUB_ISSUER = "https://token.actions.githubusercontent.com"
 WORKFLOW_PATH = ".github/workflows/model-release.yml"
@@ -54,7 +62,8 @@ def package(model_dir: Path, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / asset_name(model.manifest)
     with tarfile.open(path, "w:gz", format=tarfile.PAX_FORMAT) as tar:
-        for name in MEMBERS:
+        names = [*MEMBERS, *(QUANTILE_FILES[q] for q in sorted(model.quantiles))]
+        for name in names:
             data = (model_dir / name).read_bytes()
             info = tarfile.TarInfo(name)
             info.size = len(data)
@@ -70,7 +79,7 @@ def extract(archive: Path, target: Path) -> None:
     seen: set[str] = set()
     with tarfile.open(archive, "r:gz") as tar:
         for member in tar.getmembers():
-            if member.name not in MEMBERS or member.name in seen:
+            if member.name not in (*MEMBERS, *OPTIONAL_MEMBERS) or member.name in seen:
                 raise ReleaseError(f"unexpected archive member {member.name!r}")
             if not member.isreg():
                 raise ReleaseError(f"archive member {member.name!r} is not a regular file")
@@ -81,7 +90,7 @@ def extract(archive: Path, target: Path) -> None:
                 raise ReleaseError(f"cannot read {member.name!r}")
             (target / member.name).write_bytes(source.read(MAX_MEMBER_BYTES + 1))
             seen.add(member.name)
-    if seen != set(MEMBERS):
+    if not set(MEMBERS) <= seen:
         raise ReleaseError(f"archive lacks {sorted(set(MEMBERS) - seen)}")
 
 

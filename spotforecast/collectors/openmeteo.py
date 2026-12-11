@@ -25,6 +25,10 @@ log = logging.getLogger(__name__)
 
 SINGLE_RUNS_URL = "https://single-runs-api.open-meteo.com/v1/forecast"
 DEFAULT_MODEL = "ecmwf_ifs"
+# 144 h covers all of D+5 from a 00 UTC run (the 5-day forecast). It costs no more of
+# the Open-Meteo quota than 120 h (one call per location up to two weeks). Shorter runs
+# (ECMWF 06/18 UTC) simply return nulls past their end. Runs stored before were 120 h.
+FORECAST_HOURS = 144
 DEFAULT_VARIABLES = ("temperature_2m", "wind_speed_100m", "shortwave_radiation", "cloud_cover")
 # Hourly values that describe the hour before their timestamp (means or sums).
 PRECEDING_HOUR = frozenset(
@@ -211,7 +215,7 @@ class OpenMeteoClient:
         locations: tuple[Location, ...],
         variables: tuple[str, ...] = DEFAULT_VARIABLES,
         model: str = DEFAULT_MODEL,
-        forecast_hours: int = 120,
+        forecast_hours: int = FORECAST_HOURS,
     ) -> RunResponse:
         params = {
             "latitude": ",".join(f"{loc.latitude:.4f}" for loc in locations),

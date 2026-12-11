@@ -1,0 +1,129 @@
+"""Five-day horizon, quantile models and per-lead-day acceptance (PLAN.md phase 6)."""
+
+from datetime import date
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from spotforecast.evaluation.acceptance import acceptance_manifest, accepted_offsets, evaluate_offsets
+from spotforecast.features.weather_model import FeatureData, build_features
+from spotforecast.forecast import service
+from spotforecast.models import release
+from spotforecast.models.weather_model import QUANTILE_FILES, WeatherModel, train, training_rows
+from spotforecast.timeutil import day_hours
+from tests.test_weather_model import LOCS, synthetic
+
+
+def _run(issued: str, hours: int, value: float) -> pd.DataFrame:
+    run = pd.Timestamp(issued)
+    valid = pd.date_range(run, periods=hours, freq="h")
+    return pd.DataFrame(
+        [
+            {
+                "issued_at": run,
+                "available_at": run + pd.Timedelta(hours=6),
+                "location": loc,
+                "variable": var,
+                "valid_from": t,
+                "value": value,
+            }
+            for loc in LOCS
+            for var in ("temperature_2m", "wind_speed_100m")
+            for t in valid
+        ]
+    )
+
+
+def test_each_hour_uses_the_newest_run_that_covers_it():
+    # 00 UTC run reaches 120 h; the newer 06 UTC run only 90 h (as ECMWF's 06/18 runs).
+    weather = pd.concat([_run("2025-09-10T00:00Z", 120, 1.0), _run("2025-09-10T06:00Z", 90, 2.0)])
+    # Only FI prices: a missing neighbour area must not break the features.
+    prices = {"FI": pd.Series(50.0, pd.date_range("2025-08-01T00:00Z", "2025-09-11T00:00Z", freq="h"))}
+    data = FeatureData(prices=prices, weather=weather, locations=LOCS)
+    decision = pd.Timestamp("2025-09-10T13:00Z")  # both runs available
+    hours = pd.date_range("2025-09-13T20:00Z", "2025-09-15T04:00Z", freq="h")
+    f = build_features(data, decision, hours)
+    newer = hours < pd.Timestamp("2025-09-14T00:00Z")  # 06 UTC + 90 h
+    older = ~newer & (hours < pd.Timestamp("2025-09-15T00:00Z"))  # 00 UTC + 120 h
+    assert (f.loc[newer, "temp_mean"] == 2.0).all() and (f.loc[newer, "weather_run_age_h"] == 7).all()
+    assert (f.loc[older, "temp_mean"] == 1.0).all() and (f.loc[older, "weather_run_age_h"] == 13).all()
+    assert f.loc[hours >= pd.Timestamp("2025-09-15T00:00Z"), "temp_mean"].isna().all()
+
+
+def _row(hit, mae, regret, days=60):
+    return {"common_days": days, "cheapest_hit_3": hit, "mae_eur_mwh": mae, "regret3_eur_mwh": regret}
+
+
+def test_acceptance_per_lead_day():
+    good, bad, base = _row(0.8, 20, 4), _row(0.6, 40, 9), _row(0.7, 30, 6)
+    metrics = {
+        "by_model": {
+            "weather": {"1": good, "2": good, "3": good, "4": bad, "5": good | {"common_days": 5}},
+            "last-week": {str(o): base for o in range(1, 6)},
+        }
+    }
+    by = evaluate_offsets(metrics)
+    assert [o for o, a in by.items() if a.accepted] == [1, 2, 3]
+    block = acceptance_manifest(metrics)
+    assert block["accepted"] and block["accepted_offsets"] == [1, 2, 3]
+    assert accepted_offsets({"acceptance": block}) == (1, 2, 3)
+    assert accepted_offsets({}) is None  # older model: no per-day acceptance
+
+
+@pytest.fixture(scope="module")
+def trained(tmp_path_factory):
+    prices, weather = synthetic(days=200)
+    data = FeatureData(prices=prices, weather=weather, locations=LOCS)
+    rows = training_rows(data, date(2025, 7, 1), date(2025, 11, 15))
+    model = train(rows, LOCS, pd.Timestamp("2025-10-15T00:00Z"), {}, max_rounds=200)
+    return data, model.save(tmp_path_factory.mktemp("m") / "local-1")
+
+
+def test_quantile_models_round_trip_and_release_archive(trained, tmp_path):
+    data, path = trained
+    model = WeatherModel.load(path, LOCS)
+    assert model.manifest["model_type"] == "lightgbm-quantile"
+    feats = build_features(data, pd.Timestamp("2025-11-20T08:00Z"), day_hours(date(2025, 11, 24)))
+    p = model.predict(feats)
+    assert p["p50"].notna().all() and (p["p10"] <= p["p50"]).all() and (p["p50"] <= p["p90"]).all()
+    # Hours without weather are never guessed.
+    far = build_features(data, pd.Timestamp("2025-11-20T08:00Z"), day_hours(date(2025, 11, 26)))
+    assert model.predict(far)["p50"].isna().all()
+
+    archive = release.package(path, tmp_path / "dist")
+    out = tmp_path / "x"
+    release.extract(archive, out)
+    assert {p.name for p in out.iterdir()} == {"model.txt", "manifest.json", *QUANTILE_FILES.values()}
+    assert WeatherModel.load(out, LOCS).quantiles.keys() == {"p10", "p90"}
+
+    (out / QUANTILE_FILES["p90"]).unlink()
+    with pytest.raises(Exception, match="missing"):
+        WeatherModel.load(out, LOCS)
+
+
+def test_forecaster_extends_to_accepted_lead_days(trained):
+    data, path = trained
+    model = WeatherModel.load(path, LOCS)
+    now = pd.Timestamp("2025-11-20T08:00Z")  # 10:00 local, 00 UTC run available
+    hours = service.target_hours(pd.Timestamp("2025-11-20T22:00Z"), now, 72)
+
+    def frame(offsets):
+        model.manifest["acceptance"] = {"accepted_offsets": offsets}
+        return service.forecast_frame(data, model, now, hours)[0]
+
+    ok = frame([1, 2, 3, 4, 5])
+    local_day = ok.index.tz_convert("Europe/Helsinki").date
+    # D+4 (24.11) fully forecast by the model, beyond the 72 h baseline horizon.
+    d4 = ok[local_day == date(2025, 11, 24)]
+    assert len(d4) == 24 and (d4["status"] == "ok").all()
+    # D+5 only as far as the 120 h run reaches; nothing after it.
+    assert ok.index.max() < pd.Timestamp("2025-11-25T00:00Z")
+    assert ok.loc[ok.index > hours[-1], "status"].eq("ok").all()
+
+    only12 = frame([1, 2])
+    days = set(only12.index.tz_convert("Europe/Helsinki").date)
+    assert date(2025, 11, 24) not in days  # not accepted: not shown
+    d3 = only12[only12.index.tz_convert("Europe/Helsinki").date == date(2025, 11, 23)]
+    assert len(d3) and (d3["status"] == "degraded").all()  # within 72 h: baseline fallback
+    assert np.isnan(d3["p10"]).all()

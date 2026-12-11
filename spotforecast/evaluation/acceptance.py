@@ -4,6 +4,10 @@ PLAN.md section 9: the model must beat the baseline in cheapest-hours hit rate a
 for D+2, and its regret must be smaller than the baseline's, before it is recommended
 for steering consumption. A 10 % improvement is the target, reported but not required.
 
+Each lead day (D+1..D+5) is also judged on its own with the same rule: a lead day
+whose forecasts do not beat the baselines is not shown by the forecaster. The
+release gate is D+2, the MVP's criterion.
+
 The input is the `metrics` block that `train` writes into the model manifest. Every
 model there was scored on the same test days (`common_days`), so the comparison is fair.
 The model is compared with the best baseline for each metric separately.
@@ -133,6 +137,41 @@ def evaluate(metrics: dict | None, offset: int = OFFSET, min_days: int = MIN_DAY
     return Acceptance(accepted, offset, days, checks, reasons)
 
 
+def evaluate_offsets(metrics: dict | None, min_days: int = MIN_DAYS) -> dict[int, Acceptance]:
+    """Acceptance per lead day found in the metrics."""
+    by_model = (metrics or {}).get("by_model") or {}
+    offsets = sorted({int(o) for o in (by_model.get(MODEL) or {})})
+    return {o: evaluate(metrics, offset=o, min_days=min_days) for o in offsets}
+
+
+def acceptance_manifest(metrics: dict | None) -> dict:
+    """The manifest's `acceptance` block: the D+2 release gate plus every lead day."""
+    by_offset = evaluate_offsets(metrics)
+    gate = evaluate(metrics)
+    return gate.as_dict() | {
+        "by_offset": {str(o): a.as_dict() for o, a in by_offset.items()},
+        "accepted_offsets": [o for o, a in by_offset.items() if a.accepted],
+    }
+
+
+def accepted_offsets(manifest: dict) -> tuple[int, ...] | None:
+    """Lead days the model may forecast; None if the manifest predates per-day acceptance."""
+    block = manifest.get("acceptance")
+    if not isinstance(block, dict) or "accepted_offsets" not in block:
+        return None
+    return tuple(int(o) for o in block["accepted_offsets"])
+
+
+def full_report(metrics: dict | None) -> str:
+    parts = [evaluate(metrics).report(), "", "per lead day:"]
+    for offset, a in evaluate_offsets(metrics).items():
+        if offset == OFFSET:
+            parts.append(f"  D+{offset}: see above")
+            continue
+        parts.append("  " + a.report().replace("\n", "\n  "))
+    return "\n".join(parts)
+
+
 # Columns of the release notes' metrics table: manifest key -> heading.
 NOTE_COLUMNS = {
     "common_days": "days",
@@ -149,7 +188,7 @@ NOTE_COLUMNS = {
 def release_notes(manifest: dict, asset: str) -> str:
     """Markdown for a GitHub release body: what the model is and how it scored (PLAN.md 9)."""
     metrics = manifest.get("metrics") or {}
-    acceptance = evaluate(metrics)
+    shown = accepted_offsets({"acceptance": acceptance_manifest(metrics)}) or ()
     lines = [
         f"## Model `{asset}`",
         "",
@@ -159,11 +198,13 @@ def release_notes(manifest: dict, asset: str) -> str:
         f"- Locked test: {metrics.get('test_from', '?')} .. {metrics.get('test_until', '?')}",
         f"- Price sources (rows): {manifest.get('price_sources') or 'not recorded'}",
         f"- SHA-256 of model.txt: `{manifest.get('sha256', '?')}`",
+        f"- Lead days forecast (accepted): {', '.join(f'D+{o}' for o in shown) or 'none'}",
+        f"- P10..P90 coverage on validation: {manifest.get('validation_coverage') or 'not recorded'}",
         "",
-        "### Acceptance (D+2 against the best baseline per metric)",
+        "### Acceptance (against the best baseline per metric; D+2 is the release gate)",
         "",
         "```",
-        acceptance.report(),
+        full_report(metrics),
         "```",
         "",
         "### Locked-test metrics",

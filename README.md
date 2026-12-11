@@ -19,7 +19,7 @@ model releases (phase 5).
 | `migrate` | Applies database migrations on startup, then exits |
 | `collector` | Every 15 min: imports archived forecasts, fetches actual wind, consumption and production from Fingrid and day-ahead prices (FI, SE1, SE3, EE) and generation unit outages (hourly) from ENTSO-E, FI and EE prices also from Elering (fallback), and the newest ECMWF IFS weather run from Open-Meteo |
 | `model-updater` | At start and daily: installs signed prebuilt models from GitHub Releases into the `models` volume |
-| `forecaster` | At :07 every hour: forecasts the hours after the last confirmed price, up to 72 h ahead |
+| `forecaster` | At :07 every hour: forecasts the hours after the last confirmed price, up to 72 h ahead and up to D+5 where the model is accepted and weather reaches |
 | `api` | REST API, web UI and Home Assistant sensor, on `127.0.0.1:8000` by default |
 
 ### Why the archiver first?
@@ -152,7 +152,7 @@ MAE, bias, RMSE, and the regret of always running at 01:00 for comparison.
 
 ### WeatherModel (local training)
 
-The first learned model is a LightGBM median (P50) forecast from weather runs (temperature,
+The learned model is a set of LightGBM quantile forecasts (P10, P50, P90) from weather runs (temperature,
 100 m wind, radiation, cloud cover at 11 points), lagged FI and neighbour prices, nuclear
 outages known at the decision time, and calendar features. Train it from your own data and
 score it on a locked test period against the baselines:
@@ -164,14 +164,23 @@ docker compose --profile trainer run --rm trainer backtest --since 2026-09-01 --
 ```
 
 The last 90 days are the locked test, the 60 days before them the validation period
-(early stopping and the empirical P10/P90 band). The model is saved as LightGBM's text
-format plus a JSON manifest with the feature list and a SHA-256 checksum; loading
+(early stopping, and calibrating P10..P90 per lead day so that about 80 % of prices fall
+inside). The models are saved in LightGBM's text format plus a JSON manifest with the feature list and a SHA-256 checksum; loading
 refuses a changed file or a different feature schema.
+
+Forecasts reach D+5 (local days after today), but only hours that a weather run covers:
+each hour uses the newest run available at the decision time that reaches it. Weather runs
+are fetched 144 h long, which covers D+5 from the 00 UTC run (runs stored earlier are
+120 h, enough for D+4). Nothing is filled in past the weather: those hours are not
+forecast. Each lead day is judged separately (below), and the forecaster shows only the
+lead days that beat the baselines; within the first 72 h a rejected lead day falls back to
+the 4-week median baseline, marked `degraded`.
 
 `train` ends with an acceptance check (PLAN.md section 9) on the locked test, for D+2:
 the model must beat the best baseline in cheapest-3-hours hit rate, MAE and regret, on
 the same test days (at least 30). A 10 % improvement is the target and is reported, not
-required. The result is stored in the manifest as `acceptance`.
+required. The same rule is applied to every lead day D+1..D+5; the result, with the
+accepted lead days, is stored in the manifest as `acceptance`.
 
 ### Prebuilt models (signed releases)
 
