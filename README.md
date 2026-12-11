@@ -151,6 +151,12 @@ docker compose run -d --name weather-backfill collector backfill --since 2024-04
 docker logs -f weather-backfill
 ```
 
+Quickest route to a first model: training decides at 10:00 Finnish time, when the
+newest run available is 00 UTC, so `--run-hours 0` fetches a trainable history for a
+quarter of the quota (a year of 00 UTC runs is about 4 000 Open-Meteo calls, under one
+day's free limit). Run it again later without the flag to fill in the other runs, which
+the hourly forecaster uses.
+
 `--newest-first` fetches the latest runs first and works back to `--since`, so the most
 recent (and most relevant) history is ready for training while older runs still arrive.
 

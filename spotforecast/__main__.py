@@ -118,6 +118,7 @@ def cmd_backfill(args: argparse.Namespace) -> int:
         weather_runs_per_day=args.weather_runs_per_day or None,
         wait_for_quota=args.wait_for_quota,
         newest_first=args.newest_first,
+        run_hours=tuple(args.run_hours) if args.run_hours else None,
     )
     if failures:
         logging.error("backfill incomplete, %d failure(s); rerun to fetch the rest:", len(failures))
@@ -452,6 +453,14 @@ def main(argv: list[str] | None = None) -> int:
         "--newest-first",
         action="store_true",
         help="fetch weather runs from the latest back to --since (recent history is usable sooner)",
+    )
+    p_backfill.add_argument(
+        "--run-hours",
+        type=int,
+        nargs="+",
+        choices=[0, 6, 12, 18],
+        help="only these UTC weather runs, e.g. '--run-hours 0': training decides at 10:00 local "
+        "and uses the 00 UTC run, so this gets a trainable history for a quarter of the quota",
     )
     p_backfill.set_defaults(func=cmd_backfill)
     p_backtest = sub.add_parser("backtest", help="score baseline models on stored prices (phase 3)")

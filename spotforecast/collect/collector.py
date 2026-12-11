@@ -522,6 +522,7 @@ class Collector:
         weather_runs_per_day: int | None = None,
         wait_for_quota: bool = False,
         newest_first: bool = False,
+        run_hours: tuple[int, ...] | None = None,
     ) -> list[str]:
         """Fetch history in chunks. Safe to rerun: every write is idempotent.
 
@@ -532,7 +533,8 @@ class Collector:
         hourly or daily limit, the backfill waits for the next period if
         `wait_for_quota`, otherwise stops and reports where to continue. With
         `newest_first` weather runs are fetched from the latest back, so recent history
-        is usable for training before the oldest runs arrive.
+        is usable for training before the oldest runs arrive. `run_hours` limits the
+        weather runs to those UTC initialisation hours (default: all four).
         """
         start, end = local_day_start(since), local_day_start(until)
         failures: list[str] = []
@@ -561,7 +563,9 @@ class Collector:
             # Runs that cannot be published yet are not requested.
             last_run = latest_available_run(now or datetime.now(UTC), self.settings.weather_publish_delay)
             runs = run_times(
-                start, min(end, last_run + timedelta(seconds=1)), self.settings.weather_backfill_run_hours
+                start,
+                min(end, last_run + timedelta(seconds=1)),
+                run_hours or self.settings.weather_backfill_run_hours,
             )
             if newest_first:
                 runs.reverse()
