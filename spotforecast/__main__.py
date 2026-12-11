@@ -289,7 +289,12 @@ def cmd_package_model(args: argparse.Namespace) -> int:
     except (ModelError, OSError, ValueError, KeyError) as exc:
         logging.error("cannot package %s: %s", model_dir, exc)
         return 1
+    from spotforecast.evaluation.acceptance import release_notes
+
+    notes = path.with_name(path.name.removesuffix(".tar.gz") + ".md")
+    notes.write_text(release_notes(manifest, path.name), encoding="utf-8")
     print(path)
+    print(f"{notes} (paste into the release description)")
     return 0
 
 
