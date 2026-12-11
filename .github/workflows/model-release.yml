@@ -38,7 +38,8 @@ jobs:
             exit 0
           fi
           for f in "${files[@]}"; do
-            uv run python -m spotforecast verify-model "$f"
+            # Only a model that beat the baselines on its locked test set is signed.
+            uv run python -m spotforecast verify-model "$f" --require-accepted
             uv run sigstore sign --bundle "$f.sigstore.json" "$f"
             # The same check the updater makes.
             uv run python -m spotforecast verify-model "$f" --bundle "$f.sigstore.json" --repo "$REPO" --tag "$TAG"
