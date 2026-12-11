@@ -104,9 +104,12 @@ already stored cost nothing). Or let it run unattended until done:
 
 ```sh
 docker compose run -d --name weather-backfill collector backfill --since 2024-04-01 \
-  --only weather --wait-for-quota
+  --only weather --wait-for-quota --newest-first
 docker logs -f weather-backfill
 ```
+
+`--newest-first` fetches the latest runs first and works back to `--since`, so the most
+recent (and most relevant) history is ready for training while older runs still arrive.
 
 `--weather-runs-per-day 0` removes the cap (with an API key, for example). When the API
 reports its hourly or daily limit the backfill stops cleanly instead of marking runs
