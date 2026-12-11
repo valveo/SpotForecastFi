@@ -173,7 +173,10 @@ def test_api_works_with_its_own_role(engine):
             "/api/v1/timeline?hours=24",
             "/api/v1/cheap-periods?hours=3&within=24&count=2",
             "/api/v1/ha/sensor?hours=3",
-            "/",
+            "/api/v1/metrics?days=7",
+            "/api/v1/production/forecast?hours=24",
+            "/api/v1/outages",
+            "/api/v1/status",
         ):
             assert client.get(path).status_code == 200, path
         # Saving twice: an INSERT, then an UPDATE that closes the previous version.

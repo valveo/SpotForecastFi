@@ -155,8 +155,6 @@ def test_model_forecast_and_api(seeded, tmp_path):
         ).status_code
         == 422
     )
-    assert client.get("/").status_code == 200
-    assert client.get("/vendor/echarts.min.js").status_code == 200
 
 
 def test_stale_forecast_state():

@@ -37,6 +37,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["spotforecast"]
+# The built web UI is not in Git (frontend/ builds it), so list it explicitly.
+artifacts = ["spotforecast/web/ui/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

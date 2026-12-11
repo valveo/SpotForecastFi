@@ -14,13 +14,14 @@ from typing import Annotated, Literal
 
 import pandas as pd
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import Engine
 
 from spotforecast import __version__
-from spotforecast.api import queries
+from spotforecast.api import accuracy, queries
 from spotforecast.db.session import make_engine
+from spotforecast.features.outages import unavailable_capacity
 from spotforecast.pricing import store
 from spotforecast.pricing.tariff import ProfileHistory, TariffError, TariffInput, mean_transfer
 
@@ -30,6 +31,18 @@ PriceMode = Annotated[
     Query(description="spot (default) or total: spot plus your price profile, with a breakdown"),
 ]
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+UI_DIR = WEB_DIR / "ui"  # the built Vue app: frontend/, npm run build (not in Git)
+
+# Fingrid metric -> field in /api/v1/production/forecast (MW, hourly means).
+PRODUCTION_FORECASTS = {
+    "wind_power_forecast": "wind_forecast",
+    "solar_power_forecast": "solar_forecast",
+    "consumption_forecast": "consumption_forecast",
+}
+PRODUCTION_OBSERVATIONS = {"wind_power": "wind_actual", "consumption": "consumption_actual"}
+PRODUCTION_FIELDS = (*PRODUCTION_FORECASTS.values(), *PRODUCTION_OBSERVATIONS.values())
+OUTAGE_TYPES = {"A53": "planned", "A54": "forced"}
+PSR_TYPES = {"B14": "nuclear", "B12": "hydro", "B19": "wind", "B16": "solar", "B01": "biomass"}
 
 
 def _snt(eur_mwh: float | None) -> float | None:
@@ -196,6 +209,27 @@ def profile_json(history: ProfileHistory) -> dict:
     }
 
 
+def hourly_means(rows: list[dict], fields: dict[str, str]) -> dict[datetime, dict]:
+    """{hour: {field: time-weighted mean}} from values at any resolution up to an hour."""
+    if not rows:
+        return {}
+    frame = pd.DataFrame(rows)
+    frame = frame[frame["value"].notna()]
+    if frame.empty:
+        return {}
+    frame["valid_from"] = pd.to_datetime(frame["valid_from"], utc=True)
+    frame["valid_to"] = pd.to_datetime(frame["valid_to"], utc=True)
+    frame["hour"] = frame["valid_from"].dt.floor("h")
+    frame["w"] = (frame["valid_to"] - frame["valid_from"]).dt.total_seconds()
+    frame["wv"] = frame["w"] * frame["value"]
+    grouped = frame.groupby(["hour", "metric"])[["wv", "w"]].sum()
+    out: dict[datetime, dict] = {}
+    for (hour, metric), r in grouped.iterrows():
+        if r["w"] > 0:
+            out.setdefault(hour.to_pydatetime(), {})[fields[metric]] = round(float(r["wv"] / r["w"]), 1)
+    return out
+
+
 def get_engine(request: Request) -> Engine:
     if request.app.state.engine is None:
         request.app.state.engine = make_engine()
@@ -224,8 +258,9 @@ def create_app(
         start = now.replace(minute=0, second=0, microsecond=0)
         return now, start, start + timedelta(hours=hours)
 
-    def timeline_for(db: Engine, hours: int) -> tuple[datetime, list[dict]]:
+    def timeline_for(db: Engine, hours: int, past_hours: int = 0) -> tuple[datetime, list[dict]]:
         now, start, end = window(hours)
+        start -= timedelta(hours=past_hours)
         with db.connect() as conn:
             confirmed = queries.confirmed_prices(conn, "FI", start, end)
             forecast = queries.latest_forecast(conn, start, end)
@@ -351,9 +386,12 @@ def create_app(
 
     @app.get("/api/v1/timeline")
     def timeline(
-        db: Db, hours: Annotated[int, Query(ge=1, le=168)] = 72, price_mode: PriceMode = "spot"
+        db: Db,
+        hours: Annotated[int, Query(ge=1, le=168)] = 72,
+        price_mode: PriceMode = "spot",
+        past_hours: Annotated[int, Query(ge=0, le=48, description="also this many hours before now")] = 0,
     ) -> dict:
-        _, items = timeline_for(db, hours)
+        _, items = timeline_for(db, hours, past_hours)
         history = history_for(db, price_mode)
         if history is not None:
             add_totals(items, history)
@@ -421,6 +459,137 @@ def create_app(
             "updated": _iso(now),
         }
 
+    @app.get("/api/v1/metrics")
+    def metrics(
+        db: Db,
+        days: Annotated[int, Query(ge=1, le=90)] = 30,
+        cheapest_hours: Annotated[int, Query(ge=1, le=12)] = 3,
+    ) -> dict:
+        """Realised accuracy of stored forecasts against confirmed prices (spot, c/kWh).
+
+        Counts only forecasts available before the day-ahead auction, per lead day 1-3, with
+        the same hour a week earlier as the naive reference (`naive_mae`).
+        """
+        now = clock()
+        end = now.replace(minute=0, second=0, microsecond=0)
+        start = end - timedelta(days=days)
+        with db.connect() as conn:
+            actuals = queries.hourly_actuals(conn, "FI", start - timedelta(days=7), end)
+            forecasts = queries.lead_forecasts(conn, start, end)
+        return {"days": days, "since": _iso(start), "until": _iso(end)} | accuracy.summarise(
+            actuals, forecasts, start, cheapest_hours
+        )
+
+    @app.get("/api/v1/production/forecast")
+    def production(
+        db: Db,
+        hours: Annotated[int, Query(ge=1, le=168)] = 72,
+        past_hours: Annotated[int, Query(ge=0, le=168)] = 24,
+    ) -> dict:
+        """Fingrid wind, solar and consumption forecasts (newest version) and realised values,
+        plus unavailable nuclear capacity known now. Hourly means, MW."""
+        now, start, end = window(hours)
+        start = start - timedelta(hours=past_hours)
+        with db.connect() as conn:
+            fc = queries.latest_inputs(conn, "fingrid", list(PRODUCTION_FORECASTS), "FI", start, end)
+            obs = queries.observations(conn, "fingrid", list(PRODUCTION_OBSERVATIONS), "FI", start, end)
+            nuclear = unavailable_capacity(conn, now, start, end)
+        values = hourly_means(fc, PRODUCTION_FORECASTS)
+        for hour, extra in hourly_means(obs, PRODUCTION_OBSERVATIONS).items():
+            values.setdefault(hour, {}).update(extra)
+        nuclear_by_hour = {h: mw for h, mw in nuclear}
+        items = []
+        hour = start
+        while hour < end:
+            v = values.get(hour, {})
+            wind, solar, load = (v.get(k) for k in PRODUCTION_FORECASTS.values())
+            items.append(
+                {
+                    "start": _iso(hour),
+                    "end": _iso(hour + timedelta(hours=1)),
+                    **{f: v.get(f) for f in PRODUCTION_FIELDS},
+                    # Consumption left for other generation and imports: the main price driver.
+                    "net_load_forecast": None
+                    if load is None or wind is None
+                    else round(load - wind - (solar or 0.0), 1),
+                    "nuclear_unavailable": nuclear_by_hour.get(hour),
+                }
+            )
+            hour += timedelta(hours=1)
+        return {
+            "area": "FI",
+            "unit": "MW",
+            "now": _iso(now),
+            "source": "Fingrid open data (forecasts 245/248/166, realised 75/124); outages ENTSO-E",
+            "production": items,
+        }
+
+    @app.get("/api/v1/outages")
+    def outages(db: Db, days: Annotated[int, Query(ge=1, le=60)] = 14) -> dict:
+        """Generation unavailability messages (ENTSO-E A80) for FI that apply now or within `days`."""
+        now = clock()
+        with db.connect() as conn:
+            rows = queries.outages(conn, "FI", now, now, now + timedelta(days=days))
+        return {
+            "area": "FI",
+            "unit": "MW",
+            "now": _iso(now),
+            "outages": [
+                {
+                    "unit_name": r["unit_name"],
+                    "type": PSR_TYPES.get(r["psr_type"], r["psr_type"]),
+                    "kind": OUTAGE_TYPES.get(r["business_type"], r["business_type"]),
+                    "start": _iso(r["outage_start"]),
+                    "end": _iso(r["outage_end"]),
+                    "nominal_mw": r["nominal_mw"],
+                    "min_available_mw": r["min_available_mw"],
+                    "unavailable_mw": None
+                    if r["nominal_mw"] is None or r["min_available_mw"] is None
+                    else max(r["nominal_mw"] - r["min_available_mw"], 0.0),
+                    "ongoing": r["outage_start"] <= now,
+                    "reason": r["reason"],
+                    "revision": r["revision"],
+                    "published_at": _iso(r["created_at"]),
+                }
+                for r in rows
+            ],
+        }
+
+    @app.get("/api/v1/status")
+    def status(db: Db) -> dict:
+        """Data sources, price coverage, installed models and recent forecast runs."""
+        now = clock()
+        with db.connect() as conn:
+            sources = queries.source_status(conn, now - timedelta(hours=24))
+            coverage = queries.price_coverage(conn)
+            installed = queries.models(conn)
+            runs = queries.forecast_runs(conn, now - timedelta(hours=48))
+        return {
+            "now": _iso(now),
+            "version": __version__,
+            "sources": [
+                {
+                    "source": r["source"],
+                    "last_status": r["last_status"],
+                    "last_attempt": _iso(r["last_attempt"]),
+                    "last_ok": _iso(r["last_ok"]),
+                    "last_available": _iso(r["last_available"]),
+                    "runs_24h": r["runs_recent"],
+                    "failed_24h": r["failed_recent"],
+                }
+                for r in sources
+            ],
+            "prices": [
+                {k: _iso(v) if isinstance(v, datetime) else v for k, v in r.items()} for r in coverage
+            ],
+            "models": [
+                {k: _iso(v) if isinstance(v, datetime) else v for k, v in r.items()} for r in installed
+            ],
+            "forecast_runs": [
+                {k: _iso(v) if isinstance(v, datetime) else v for k, v in r.items()} for r in runs
+            ],
+        }
+
     @app.get("/api/v1/tariff-profile")
     def get_tariff_profile(db: Db) -> dict:
         with db.connect() as conn:
@@ -446,22 +615,26 @@ def create_app(
         with db.connect() as conn:
             return profile_json(store.load_history(conn))
 
-    if (WEB_DIR / "vendor").is_dir():
-        app.mount("/vendor", StaticFiles(directory=WEB_DIR / "vendor"), name="vendor")
-
-    def page(name: str) -> FileResponse:
-        path = WEB_DIR / name
-        if not path.exists():
-            raise HTTPException(404)
-        return FileResponse(path)
+    # The web UI: a single-page app with hash routes (#/accuracy ...), so it also
+    # works behind a proxy under a sub-path. Assets have content hashes in their names.
+    if (UI_DIR / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=UI_DIR / "assets"), name="assets")
 
     @app.get("/", include_in_schema=False)
     def index():
-        return page("index.html")
+        path = UI_DIR / "index.html"
+        if not path.exists():
+            return HTMLResponse(
+                "<h1>SpotForecastFi</h1><p>The web UI is not built. Run <code>npm ci && npm run build</code> "
+                "in <code>frontend/</code>, or use the Docker image. The API docs are at "
+                '<a href="docs">docs</a>.</p>',
+                status_code=503,
+            )
+        return FileResponse(path, headers={"Cache-Control": "no-cache"})
 
     @app.get("/settings", include_in_schema=False)
     def settings():
-        return page("settings.html")
+        return RedirectResponse("./#/settings")
 
     return app
 

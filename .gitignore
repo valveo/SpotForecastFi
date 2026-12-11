@@ -9,3 +9,5 @@ dist/
 build/
 *.egg-info/
 /data/
+/spotforecast/web/ui/
+node_modules/

@@ -8,3 +8,5 @@
 tests
 docs
 data
+frontend/node_modules
+spotforecast/web/ui
