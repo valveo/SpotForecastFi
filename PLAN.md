@@ -1,10 +1,10 @@
 # SpotForecast FI – project plan
-10 Dec 2026 | Version 1.4 (English translation of v1.3)
+11 Dec 2026 | Version 1.5 (5-day forecast instead of 7 days; v1.4 = English translation of v1.3)
 
 ## 1. Goal and scope
 An open-source system for forecasting the day-ahead electricity spot price of the Finnish (FI) bidding zone. Anyone can install it on their own server with Docker containers and use it however they like. The main use is steering consumption (e.g. hot water, EV charging, heating): what matters most is spotting the coming cheap and expensive periods, not hitting every price exactly.
 
-First version: 72 h hourly forecast, with confirmed 15-minute prices as a separate series; a 7-day daily forecast later. A 15-minute forecast only once its added value has been tested. The spot forecast itself, training and market price data stay in EUR/MWh without tax; the user interface converts to c/kWh (EUR/MWh / 10). Already in the MVP the user can define their own contract's retail margin, variable network (transfer) fee, electricity tax and VAT rate. The service shows the spot price and each price component separately, plus their sum (total price without and with VAT). Negative spot and total prices are kept, and the user's settings never affect the market price forecast itself.
+First version: 72 h hourly forecast, with confirmed 15-minute prices as a separate series; a 5-day forecast later (D+4 and D+5 shown as blocks with an uncertainty range). A 15-minute forecast only once its added value has been tested. The spot forecast itself, training and market price data stay in EUR/MWh without tax; the user interface converts to c/kWh (EUR/MWh / 10). Already in the MVP the user can define their own contract's retail margin, variable network (transfer) fee, electricity tax and VAT rate. The service shows the spot price and each price component separately, plus their sum (total price without and with VAT). Negative spot and total prices are kept, and the user's settings never affect the market price forecast itself.
 
 ### User price profile (MVP)
 - Retail margin, transfer fee and electricity tax (including the security of supply fee if the user wants): c/kWh values entered by the user. No automatic tariff or tax lookup and no assumption about the user's contract.
@@ -76,7 +76,7 @@ Ansible and TimescaleDB are not needed; Docker Compose replaces installation aut
 | Pörssisähkö.net | Confirmed prices, fallback | https://porssisahko.net/api |
 | Finnish Meteorological Institute | HARMONIE and ECMWF weather models | https://en.ilmatieteenlaitos.fi/open-data-manual-forecast-models |
 | Nord Pool UMM / REMIT | Outage messages; check the terms of use | https://umm.nordpoolgroup.com/ |
-| Nordic hydro situation | Reservoir levels (NVE, SMHI etc.), slow feature for the 7-day model | – |
+| Nordic hydro situation | Reservoir levels (NVE, SMHI etc.), slow feature for the 5-day model | – |
 | Fingrid power system state | Operational comparison | https://www.fingrid.fi/en/electricity-market-information/power-system-state/ |
 
 Fingrid API: https://data.fingrid.fi/instructions. Register and use the x-api-key header; limits 10,000 requests a day and one request every 2 s. Each installation uses its own key. Open-Meteo's free service and Sähkötin are for non-commercial use; the README says so and the sources can be swapped. The redistribution terms of Fingrid and ENTSO-E data are checked before any data (e.g. the forecast archive) is published.
@@ -119,11 +119,11 @@ Structural changes: 15-minute market from 1 Oct 2025, new interconnectors (Auror
 
 Baselines: same hour of the previous week, median of the last 4 weeks and a regularised regression. XGBoost alongside LightGBM only if an improvement is shown. In the MVP, P50 (median regression) and an empirical range from the residuals of a separate validation period, by forecast horizon; residuals of the locked test period are not used for calibration; later P10/P90 with quantile models and calibration. Later, binary classifiers for negative prices and prices above 200 EUR/MWh, with calibrated probabilities.
 
-Already in the MVP a weather-based WeatherModel is built, deriving wind and consumption features from weather forecasts; also a solar production estimate if needed. The 7-day version extends this model further. The models use wind speed at 100 m, temperature and radiation from several regions. The wind power curve is not linear; estimate regional capacity weights and validate against actual production. A weather model ensemble if the data and terms allow.
+Already in the MVP a weather-based WeatherModel is built, deriving wind and consumption features from weather forecasts; also a solar production estimate if needed. The 5-day version extends this model to D+5, only as far as the weather runs reach (no filled-in hours), with P10/P90 quantile models calibrated per lead day. The models use wind speed at 100 m, temperature and radiation from several regions. The wind power curve is not linear; estimate regional capacity weights and validate against actual production. A weather model ensemble if the data and terms allow.
 
 CRITICAL – data leakage: Fingrid 245 takes the spot price into account in the production forecast at around 15:30 on the previous day, and 246 takes the price into account for the first hour of the next day. Whether historical forecast versions are available from Fingrid's API must be verified in practice; the latest version alone is not enough for an honest 72 h backtest. Therefore:
 - Our own forecast archive starts immediately (day 1), before anything else.
-- The historical backtest is done with the WeatherModel, primarily from Open-Meteo Single Runs data. The latest complete model run whose publication was possible before the simulated decision time is chosen, taking model-specific computation and distribution delays into account (global models typically 4–6 h, regional 1–3 h). Previous Runs is suitable for complementary comparison, not automatically for reconstructing a given decision time. Production uses the same weather model and feature transformations as the backtest. This is part of the MVP, not deferred to the 7-day phase.
+- The historical backtest is done with the WeatherModel, primarily from Open-Meteo Single Runs data. The latest complete model run whose publication was possible before the simulated decision time is chosen, taking model-specific computation and distribution delays into account (global models typically 4–6 h, regional 1–3 h). Previous Runs is suitable for complementary comparison, not automatically for reconstructing a given decision time. Production uses the same weather model and feature transformations as the backtest. This is part of the MVP, not deferred to the 5-day phase.
 - Once enough of our own archive has accumulated, a separate GridModel is trained with weather features and Fingrid forecasts, using only the versions available before the decision time and the publication of the target price. The price-driven forecast for the first delivery hour of 246 is left out. GridModel is activated only if it beats the WeatherModel on the same test rows; the WeatherModel remains the working fallback. An experiment based on actual production is reported separately, not as a forecast test.
 
 For the hourly model, 15-minute prices are aggregated into a time-weighted mean. Old hourly prices are not treated as four independent 15-minute observations. The 15-minute model is trained on real 15-minute data from 1 Oct 2025.
@@ -131,7 +131,7 @@ For the hourly model, 15-minute prices are aggregated into a time-weighted mean.
 ## 9. Testing and success criteria
 Chronological train/validation/test split: rolling backtest and the last 90 days as a locked test set. No random split. Every feature is reconstructed as of the forecast's issue time.
 
-Evaluation by delivery day and forecast time, not as uniform 24 h blocks: D+1 in the morning before publication, D+2, D+3 and later D+4…D+7. Also by season and during price spikes.
+Evaluation by delivery day and forecast time, not as uniform 24 h blocks: D+1 in the morning before publication, D+2, D+3 and later D+4 and D+5. Each lead day must beat its baselines on its own (cheapest-hours hit rate, MAE, regret on the same test rows); a lead day that does not is neither shown nor released. Also by season and during price spikes.
 
 Primary metrics (consumption steering):
 - Cheapest-hours hit rate: the N cheapest hours chosen by the forecast fall within the 2N actually cheapest hours (share of days).
@@ -161,7 +161,7 @@ Price endpoints default to the spot price. With the optional price_mode=total pa
 
 Every response includes timestamps, units, sources, model version and state (confirmed/forecast/stale/degraded/unavailable). Missing forecast values and not yet implemented probabilities are returned as null; no pretended finer resolution. Using the API in Home Assistant: https://www.home-assistant.io/integrations/rest/. Documentation via FastAPI OpenAPI.
 
-MVP: Home Assistant REST sensors and a ready example configuration (e.g. an ApexCharts card) in the README, plus one static ECharts page (confirmed as a solid line, forecast dashed, range shaded). On the MVP settings page the user enters and edits the margin, transfer price (fixed or scheduled), electricity tax and VAT, chooses VAT-inclusive/exclusive input and switches between the spot and total price views. The chart tooltip and table break down the components; Home Assistant can use either price mode. The Vue user interface (`frontend/`, built into the image) adds wind/consumption and outages, a realised forecast error report, and model and source status; the 7-day view follows the 7-day forecast.
+MVP: Home Assistant REST sensors and a ready example configuration (e.g. an ApexCharts card) in the README, plus one static ECharts page (confirmed as a solid line, forecast dashed, range shaded). On the MVP settings page the user enters and edits the margin, transfer price (fixed or scheduled), electricity tax and VAT, chooses VAT-inclusive/exclusive input and switches between the spot and total price views. The chart tooltip and table break down the components; Home Assistant can use either price mode. The Vue user interface (`frontend/`, built into the image) adds wind/consumption and outages, a realised forecast error report, and model and source status; the 5-day view follows the 5-day forecast: D+1–D+3 hourly, D+4–D+5 as night/day/evening blocks with the uncertainty band.
 
 ## 11. Project structure
     spotforecast/
@@ -194,7 +194,7 @@ API keys in the `.env` file (not in Git; `.env.example` as the template). Databa
 | 3, 3–5 d | Baselines, WeatherModel, weather-based backtest, LightGBM P50 and regret | Chronological backtest and primary metrics |
 | 4, 2–3 d | FastAPI, HA sensor, static chart page, price profile and breakdown | HA shows the forecast, the user's total costs and settings work, API documented |
 | 5, 2–3 d | Signed model release, safe model loading, optional trainer, arm64 tests | A new installation forecasts without its own history |
-| 6, 4–8 d | GridModel once the archive is sufficient, quantiles, classifiers, 7 days, Vue UI, HA add-on | Improvement proven, uncertainty calibrated |
+| 6, 4–8 d | GridModel once the archive is sufficient, quantiles, classifiers, 5 days, Vue UI, HA add-on | Improvement proven, uncertainty calibrated |
 
 MVP (phases 0–5) an estimated 10–17 working days. The accumulation of the forecast archive limits when Fingrid's forecasts can be used as features; until then the weather-based model is the main model. Hourly forecast first, 15-minute forecast later. The software is free; commercial weather or price data is the user's own choice.
 

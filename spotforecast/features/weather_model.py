@@ -22,6 +22,10 @@ FEATURE_SCHEMA = "weather-v1"
 NEIGHBOURS = ("SE1", "SE3", "EE")
 QUARTER_HOUR_MARKET = pd.Timestamp("2025-10-01T00:00", tz=HELSINKI).tz_convert("UTC")
 _FI_HOLIDAYS = holidays.Finland(years=range(2015, 2040))
+# Each target hour takes its weather from the newest available run that covers it,
+# looking back this many runs (06/18 UTC runs are shorter than 00/12 UTC ones, and
+# the far end of the horizon may only be in an older, longer run).
+RUNS_BACK = 3
 
 # unavailable MW per hour for (decision_time, hours)
 OutageLookup = Callable[[pd.Timestamp, pd.DatetimeIndex], pd.Series]
@@ -54,14 +58,17 @@ class FeatureData:
             for run, g in w.groupby("issued_at")
         }
 
-    def weather_run(self, decision: pd.Timestamp) -> pd.Timestamp | None:
+    def weather_runs(self, decision: pd.Timestamp, limit: int = RUNS_BACK) -> list[pd.Timestamp]:
+        """Runs available at the decision time, newest initialisation first."""
         if self._runs.empty:
-            return None
-        pos = self._runs["available_at"].searchsorted(decision, side="right") - 1
-        if pos < 0:
-            return None
-        # Among runs available by now, the newest initialisation.
-        return self._runs.iloc[: pos + 1]["issued_at"].max()
+            return []
+        pos = self._runs["available_at"].searchsorted(decision, side="right")
+        available = self._runs.iloc[:pos]["issued_at"]
+        return sorted(available.unique(), reverse=True)[:limit]
+
+    def weather_run(self, decision: pd.Timestamp) -> pd.Timestamp | None:
+        runs = self.weather_runs(decision, limit=1)
+        return runs[0] if runs else None
 
 
 def feature_names(locations: tuple[str, ...]) -> list[str]:
@@ -94,9 +101,15 @@ def feature_names(locations: tuple[str, ...]) -> list[str]:
 
 def _weather_block(data: FeatureData, decision: pd.Timestamp, hours: pd.DatetimeIndex) -> pd.DataFrame:
     cols = {}
-    run = data.weather_run(decision)
     nan = pd.Series(np.nan, index=hours)
-    table = data._by_run.get(run) if run is not None else None
+    table: pd.DataFrame | None = None
+    age = pd.Series(np.nan, index=hours)
+    for run in data.weather_runs(decision):
+        part = data._by_run[run].reindex(hours)
+        if "temperature_2m" in part.columns.get_level_values(0):
+            covered = part["temperature_2m"].notna().any(axis=1) & age.isna()
+            age[covered] = (decision - run).total_seconds() / 3600
+        table = part if table is None else table.combine_first(part)
 
     def var(name: str) -> pd.DataFrame:
         if table is None or name not in table.columns.get_level_values(0):
@@ -109,9 +122,7 @@ def _weather_block(data: FeatureData, decision: pd.Timestamp, hours: pd.Datetime
         var("shortwave_radiation"),
         var("cloud_cover"),
     )
-    cols["weather_run_age_h"] = (
-        pd.Series((decision - run).total_seconds() / 3600, index=hours) if run is not None else nan
-    )
+    cols["weather_run_age_h"] = age
     cols["temp_mean"] = temp.mean(axis=1) if not temp.empty else nan
     cols["temp_min"] = temp.min(axis=1) if not temp.empty else nan
     cols["wind100_mean"] = wind.mean(axis=1) if not wind.empty else nan

@@ -1,15 +1,21 @@
-"""WeatherModel: LightGBM median (P50) on point-in-time weather and price features.
+"""WeatherModel: LightGBM quantile models (P10, P50, P90) on point-in-time weather and price features.
 
-Saved as LightGBM's own text model file plus a JSON manifest; no pickle.
-The manifest pins the feature schema and column order, and loading checks
-the model file's SHA-256 before use.
+Up to D+5, as far as the weather runs reach: rows without weather are neither
+trained on nor forecast. P10 and P90 come from their own quantile models, widened
+or narrowed per lead day on the validation period so that about 80 % of actual
+prices fall inside (split-conformal calibration). Models saved before the quantile
+models existed use an empirical residual band instead.
+
+Saved as LightGBM's own text model files plus a JSON manifest; no pickle. The
+manifest pins the feature schema and column order, and loading checks every model
+file's SHA-256 before use.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
@@ -23,8 +29,10 @@ from spotforecast.timeutil import HELSINKI, day_hours, last_known_day
 
 MANIFEST_SCHEMA = "spotforecast.model/1"
 MODEL_FILE = "model.txt"
+QUANTILE_FILES = {"p10": "model_p10.txt", "p90": "model_p90.txt"}
 MANIFEST_FILE = "manifest.json"
-OFFSETS = (1, 2, 3)
+OFFSETS = (1, 2, 3, 4, 5)
+TARGET_COVERAGE = 0.8  # P10..P90
 PARAMS = {
     "objective": "quantile",
     "alpha": 0.5,
@@ -63,6 +71,13 @@ def training_rows(
             if target.isna().all():
                 continue
             feats = build_features(data, decision, hours)
+            # No weather run reaches these hours: nothing to learn from (and nothing
+            # will be forecast for them either).
+            covered = has_weather(feats)
+            if not covered.any():
+                continue
+            feats = feats[covered]
+            target = target[covered.to_numpy()]
             feats["target"] = target.to_numpy()
             feats["decision_time"] = decision
             feats["offset"] = offset
@@ -73,24 +88,43 @@ def training_rows(
     return rows[rows["target"].notna()]
 
 
+def has_weather(feats: pd.DataFrame) -> pd.Series:
+    """Rows whose weather features are present (a run covers the hour)."""
+    return feats["temp_mean"].notna() & feats["wind100_mean"].notna()
+
+
 @dataclass
 class WeatherModel:
     booster: lgb.Booster
     manifest: dict
+    quantiles: dict[str, lgb.Booster] = field(default_factory=dict)
 
     @property
     def features(self) -> list[str]:
         return self.manifest["features"]
 
     def predict(self, feats: pd.DataFrame) -> pd.DataFrame:
+        """P10/P50/P90 per row; rows without weather are NaN (never guessed)."""
         if list(feats.columns) != self.features:
             raise ModelError("feature columns do not match the model's schema")
-        p50 = self.booster.predict(feats.to_numpy(dtype=float))
-        band = self.manifest.get("band", {})
+        x = feats.to_numpy(dtype=float)
+        p50 = self.booster.predict(x)
         offsets = feats["day_offset"].astype(int).astype(str)
-        lo = offsets.map(lambda o: band.get(o, {}).get("p10", np.nan)).to_numpy(dtype=float)
-        hi = offsets.map(lambda o: band.get(o, {}).get("p90", np.nan)).to_numpy(dtype=float)
-        return pd.DataFrame({"p10": p50 + lo, "p50": p50, "p90": p50 + hi}, index=feats.index)
+        if self.quantiles:
+            shift = self.manifest.get("conformal", {})
+            q = offsets.map(lambda o: shift.get(o, 0.0)).to_numpy(dtype=float)
+            lo = self.quantiles["p10"].predict(x) - q
+            hi = self.quantiles["p90"].predict(x) + q
+        else:
+            band = self.manifest.get("band", {})
+            lo = p50 + offsets.map(lambda o: band.get(o, {}).get("p10", np.nan)).to_numpy(dtype=float)
+            hi = p50 + offsets.map(lambda o: band.get(o, {}).get("p90", np.nan)).to_numpy(dtype=float)
+        # Separate quantile models can cross; keep the order.
+        stacked = np.sort(np.vstack([lo, p50, hi]), axis=0)
+        lo, hi = stacked[0], stacked[2]
+        out = pd.DataFrame({"p10": lo, "p50": p50, "p90": hi}, index=feats.index)
+        out[~has_weather(feats).to_numpy()] = np.nan
+        return out
 
     def forecaster(self, data: FeatureData):
         """A callable for run_backtest: (decision, hours) -> P50 series."""
@@ -106,6 +140,13 @@ class WeatherModel:
         self.booster.save_model(str(model_path))
         manifest = dict(self.manifest)
         manifest["sha256"] = hashlib.sha256(model_path.read_bytes()).hexdigest()
+        files = {}
+        for name, booster in self.quantiles.items():
+            path = directory / QUANTILE_FILES[name]
+            booster.save_model(str(path))
+            files[name] = {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        if files:
+            manifest["quantile_models"] = files
         (directory / MANIFEST_FILE).write_text(
             json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
         )
@@ -130,7 +171,21 @@ class WeatherModel:
         booster = lgb.Booster(model_str=model_bytes.decode("utf-8"))
         if booster.feature_name() != manifest["features"]:
             raise ModelError("model file features do not match the manifest")
-        return cls(booster, manifest)
+        quantiles = {}
+        for name, entry in (manifest.get("quantile_models") or {}).items():
+            if name not in QUANTILE_FILES or entry.get("file") != QUANTILE_FILES[name]:
+                raise ModelError(f"unexpected quantile model {name!r}")
+            if not (directory / entry["file"]).is_file():
+                raise ModelError(f"{entry['file']} is missing")
+            data = (directory / entry["file"]).read_bytes()
+            if hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+                raise ModelError(f"{entry['file']} checksum does not match the manifest")
+            quantiles[name] = lgb.Booster(model_str=data.decode("utf-8"))
+            if quantiles[name].feature_name() != manifest["features"]:
+                raise ModelError(f"{entry['file']} features do not match the manifest")
+        if quantiles and set(quantiles) != set(QUANTILE_FILES):
+            raise ModelError("quantile models incomplete")
+        return cls(booster, manifest, quantiles)
 
 
 def train(
@@ -154,22 +209,39 @@ def train(
     weight = np.power(0.5, age / half_life_days)
     dtrain = lgb.Dataset(train_rows[names], train_rows["target"], weight=weight, feature_name=names)
     dval = lgb.Dataset(val_rows[names], val_rows["target"], reference=dtrain)
-    booster = lgb.train(
-        PARAMS,
-        dtrain,
-        num_boost_round=max_rounds,
-        valid_sets=[dval],
-        callbacks=[lgb.early_stopping(100, verbose=False)],
-    )
-    residual = val_rows["target"].to_numpy() - booster.predict(val_rows[names].to_numpy(dtype=float))
-    band = {}
+
+    def fit(alpha: float) -> lgb.Booster:
+        return lgb.train(
+            PARAMS | {"alpha": alpha},
+            dtrain,
+            num_boost_round=max_rounds,
+            valid_sets=[dval],
+            callbacks=[lgb.early_stopping(100, verbose=False)],
+        )
+
+    booster = fit(0.5)
+    quantiles = {"p10": fit(0.1), "p90": fit(0.9)}
+    x_val = val_rows[names].to_numpy(dtype=float)
+    y_val = val_rows["target"].to_numpy()
+    val_offsets = val_rows["offset"].to_numpy()
+    lo, hi = quantiles["p10"].predict(x_val), quantiles["p90"].predict(x_val)
+    # Split-conformal (CQR): per lead day, the shift that puts TARGET_COVERAGE of the
+    # validation prices inside [P10 - q, P90 + q]; negative q narrows a too-wide band.
+    conformal, coverage = {}, {}
+    score = np.maximum(lo - y_val, y_val - hi)
     for offset in OFFSETS:
-        r = residual[val_rows["offset"].to_numpy() == offset]
-        if len(r) >= 24:
-            band[str(offset)] = {"p10": float(np.quantile(r, 0.1)), "p90": float(np.quantile(r, 0.9))}
+        sel = val_offsets == offset
+        n = int(sel.sum())
+        if n < 24:
+            continue
+        level = min(1.0, np.ceil((n + 1) * TARGET_COVERAGE) / n)
+        q = float(np.quantile(score[sel], level))
+        conformal[str(offset)] = q
+        inside = (y_val[sel] >= lo[sel] - q) & (y_val[sel] <= hi[sel] + q)
+        coverage[str(offset)] = round(float(inside.mean()), 4)
     manifest = {
         "schema": MANIFEST_SCHEMA,
-        "model_type": "lightgbm-p50",
+        "model_type": "lightgbm-quantile",
         "feature_schema": FEATURE_SCHEMA,
         "features": names,
         "weather": weather_meta,
@@ -177,8 +249,11 @@ def train(
         "validation_from": valid_from.isoformat(),
         "trained_at": datetime.now(UTC).isoformat(),
         "best_iteration": booster.best_iteration,
-        "band": band,
+        "offsets": sorted({int(o) for o in val_rows["offset"]}),
+        "conformal": conformal,
+        "validation_coverage": coverage,
+        "target_coverage": TARGET_COVERAGE,
         "params": PARAMS,
         "metrics": {},
     }
-    return WeatherModel(booster, manifest)
+    return WeatherModel(booster, manifest, quantiles)

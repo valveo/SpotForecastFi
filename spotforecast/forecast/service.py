@@ -1,10 +1,11 @@
 """Hourly forecasting job (PLAN.md 5 and 6).
 
-Forecasts every hour from the end of the confirmed prices up to 72 h ahead.
-Uses the WeatherModel when a valid one is installed; otherwise, or when its
-inputs are missing, falls back to the 4-week median baseline and marks the
-rows degraded. Hours that even the baseline cannot cover are stored as
-unavailable with null prices, never as made-up numbers.
+Forecasts every hour from the end of the confirmed prices up to 72 h ahead, and
+further, up to the end of D+5, where the WeatherModel was accepted for that lead
+day and a weather run reaches the hour. Within 72 h, hours the model cannot cover
+fall back to the 4-week median baseline, marked degraded; beyond 72 h there is no
+fallback: those hours are simply not forecast. Hours that even the baseline cannot
+cover are stored as unavailable with null prices, never as made-up numbers.
 """
 
 from __future__ import annotations
@@ -23,15 +24,20 @@ from sqlalchemy import Engine, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
 from spotforecast.db.models import ModelVersion, PriceForecast
+from spotforecast.evaluation.acceptance import accepted_offsets
 from spotforecast.evaluation.data import load_feature_data
 from spotforecast.features.weather_model import FeatureData, build_features
 from spotforecast.models.baselines import median_4_weeks, same_hour_last_week
 from spotforecast.models.release import RELEASE_DIR_PREFIX, RELEASE_INFO, release_dirs
-from spotforecast.models.weather_model import MANIFEST_FILE, ModelError, WeatherModel
+from spotforecast.models.weather_model import MANIFEST_FILE, ModelError, WeatherModel, has_weather
+from spotforecast.timeutil import HELSINKI
 
 log = logging.getLogger(__name__)
 BASELINE_VERSION = "baseline-median-4w"
 HORIZON_HOURS = 72
+MAX_OFFSET = 5  # D+5
+# Lead days a model without per-day acceptance (trained before it existed) may forecast.
+LEGACY_OFFSETS = (1, 2, 3)
 
 
 @dataclass(frozen=True)
@@ -97,23 +103,51 @@ def _utc(ts: pd.Timestamp) -> pd.Timestamp:
     return ts.tz_convert("UTC").tz_localize(None).tz_localize("UTC")
 
 
+def model_offsets(model: WeatherModel) -> set[int]:
+    """Lead days the model may forecast (0 = rest of today)."""
+    accepted = accepted_offsets(model.manifest)
+    return {0, *(LEGACY_OFFSETS if accepted is None else accepted)}
+
+
+def extended_hours(hours: pd.DatetimeIndex, now: pd.Timestamp, offsets: set[int]) -> pd.DatetimeIndex:
+    """`hours` plus the hours up to the end of the furthest allowed lead day (at most D+5)."""
+    last = min(max(offsets), MAX_OFFSET)
+    if len(hours) == 0 or last <= 0:
+        return hours
+    end_day = now.tz_convert(HELSINKI).date() + timedelta(days=last + 1)
+    end = pd.Timestamp(end_day, tz=HELSINKI).tz_convert("UTC")  # local midnight after the last day
+    if end <= hours[-1]:
+        return hours
+    more = pd.date_range(hours[-1] + pd.Timedelta(hours=1), end, freq="h", inclusive="left")
+    return hours.append(more)
+
+
 def forecast_frame(
     data: FeatureData, model: WeatherModel | None, now: pd.Timestamp, hours: pd.DatetimeIndex
 ) -> tuple[pd.DataFrame, str]:
-    """p10/p50/p90/status per hour and the version that produced the P50."""
+    """p10/p50/p90/status per hour and the version that produced the P50.
+
+    `hours` is the baseline horizon (72 h); with a model, hours beyond it that the
+    model covers (accepted lead day, weather available) are added.
+    """
     fi = data.prices.get("FI", pd.Series(dtype=float))
     base = median_4_weeks(fi, now, hours).fillna(same_hour_last_week(fi, now, hours))
     out = pd.DataFrame({"p10": np.nan, "p50": base, "p90": np.nan, "status": "degraded"}, index=hours)
     version = BASELINE_VERSION
     if model is not None:
-        feats = build_features(data, now, hours)
-        weather_ok = feats["temp_mean"].notna() & feats["wind100_mean"].notna()
-        if weather_ok.any():
-            pred = model.predict(feats)
+        offsets = model_offsets(model)
+        all_hours = extended_hours(hours, now, offsets)
+        feats = build_features(data, now, all_hours)
+        usable = has_weather(feats) & feats["day_offset"].astype(int).isin(offsets)
+        if usable.any():
+            pred = model.predict(feats[usable])
             version = model_version(model)
+            out = out.reindex(all_hours)
             for col in ("p10", "p50", "p90"):
-                out.loc[weather_ok, col] = pred.loc[weather_ok, col]
-            out.loc[weather_ok, "status"] = "ok"
+                out.loc[pred.index, col] = pred[col]
+            out.loc[pred.index, "status"] = "ok"
+            # Beyond the baseline horizon only model hours are kept.
+            out = out[out.index.isin(hours) | out.index.isin(pred.index)]
         else:
             log.warning("no weather run covers the horizon; using the baseline")
     out.loc[out["p50"].isna(), "status"] = "unavailable"

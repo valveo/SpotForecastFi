@@ -84,7 +84,11 @@ def test_train_save_load_and_beat_baseline(data, tmp_path):
     model.save(tmp_path / "m")
     loaded = WeatherModel.load(tmp_path / "m", LOCS)
     assert loaded.manifest["sha256"]
-    assert set(loaded.manifest["band"]) == {"1", "2", "3"}
+    # 120 h runs published 6 h late reach D+4 and the first hours of D+5.
+    assert set(loaded.manifest["conformal"]) == {"1", "2", "3", "4", "5"}
+    assert set(loaded.quantiles) == {"p10", "p90"}
+    cov = loaded.manifest["validation_coverage"]
+    assert all(0.75 <= c <= 0.9 for c in cov.values()), cov
 
     raw = pd.DataFrame(
         {
@@ -130,6 +134,7 @@ def test_load_refuses_tampered_or_mismatched(data, tmp_path):
 
 def test_training_rows_skip_published_days(data):
     rows = training_rows(data, date(2025, 8, 1), date(2025, 8, 3))
-    assert set(rows["offset"]) == {1, 2, 3}
-    assert len(rows) == 3 * 3 * 24
+    assert set(rows["offset"]) == {1, 2, 3, 4, 5}
+    # D+5: only the hours the 00 UTC run's 120 h still reach (until 00 UTC = 03 local).
+    assert len(rows) == 3 * (4 * 24 + 3)
     assert not (rows["decision_time"] + timedelta(0)).isna().any()

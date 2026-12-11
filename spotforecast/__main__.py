@@ -157,6 +157,7 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     from spotforecast.db.session import make_engine
     from spotforecast.evaluation.backtest import compare, run_backtest, summarise
     from spotforecast.evaluation.data import load_prices
+    from spotforecast.models.weather_model import OFFSETS
     from spotforecast.timeutil import to_hourly
 
     engine = make_engine()
@@ -168,7 +169,7 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     pd.set_option("display.width", 200)
     all_results = {}
     for name, model in _backtest_models(args, hourly, engine).items():
-        results = run_backtest(model, hourly, raw, args.since, args.until)
+        results = run_backtest(model, hourly, raw, args.since, args.until, offsets=OFFSETS)
         all_results[name] = results
         print(f"\n== {name} ({args.since}..{args.until}) ==")
         print(summarise(results).round(3).to_string())
@@ -194,7 +195,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     from spotforecast.evaluation.backtest import compare, run_backtest
     from spotforecast.evaluation.data import load_feature_data, load_prices
     from spotforecast.models.baselines import BASELINES
-    from spotforecast.models.weather_model import train, training_rows
+    from spotforecast.models.weather_model import OFFSETS, train, training_rows
     from spotforecast.timeutil import HELSINKI
 
     settings = CollectorSettings.from_env()
@@ -228,7 +229,10 @@ def cmd_train(args: argparse.Namespace) -> int:
     }
     metrics = {}
     pd.set_option("display.width", 200)
-    results = {name: run_backtest(fc, hourly, raw, test_first, args.until) for name, fc in candidates.items()}
+    results = {
+        name: run_backtest(fc, hourly, raw, test_first, args.until, offsets=OFFSETS)
+        for name, fc in candidates.items()
+    }
     # Every candidate is scored on the same days, with its own coverage alongside.
     for name, summary in compare(results).items():
         metrics[name] = {str(k): v for k, v in summary.round(4).to_dict(orient="index").items()}
@@ -239,11 +243,10 @@ def cmd_train(args: argparse.Namespace) -> int:
         "test_until": str(args.until),
         "by_model": metrics,
     }
-    from spotforecast.evaluation.acceptance import evaluate
+    from spotforecast.evaluation.acceptance import acceptance_manifest, full_report
 
-    acceptance = evaluate(model.manifest["metrics"])
-    model.manifest["acceptance"] = acceptance.as_dict()
-    print("\n" + acceptance.report())
+    model.manifest["acceptance"] = acceptance_manifest(model.manifest["metrics"])
+    print("\n" + full_report(model.manifest["metrics"]))
     model.manifest["price_sources"] = _price_sources(engine)
     out = Path(args.out or f"/data/models/local-{datetime.now(UTC):%Y%m%dT%H%M}")
     model.save(out)
@@ -277,10 +280,10 @@ def cmd_package_model(args: argparse.Namespace) -> int:
             "before publishing it",
             ", ".join(sorted(set(sources) - {"entsoe"})),
         )
-    from spotforecast.evaluation.acceptance import evaluate
+    from spotforecast.evaluation.acceptance import evaluate, full_report
 
     acceptance = evaluate(manifest.get("metrics"))
-    print(acceptance.report())
+    print(full_report(manifest.get("metrics")))
     if not acceptance.accepted and not args.force:
         logging.error("model does not beat the baselines on its test set; --force to package anyway")
         return 1
@@ -321,10 +324,10 @@ def cmd_verify_model(args: argparse.Namespace) -> int:
     print(
         f"{archive.name}: ok, cutoff {model.manifest['training_cutoff']}, sha256 {model.manifest['sha256']}"
     )
-    from spotforecast.evaluation.acceptance import evaluate
+    from spotforecast.evaluation.acceptance import evaluate, full_report
 
     acceptance = evaluate(model.manifest.get("metrics"))
-    print(acceptance.report())
+    print(full_report(model.manifest.get("metrics")))
     if args.require_accepted and not acceptance.accepted:
         logging.error("%s: not accepted for release", archive.name)
         return 1
