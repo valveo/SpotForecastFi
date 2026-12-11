@@ -234,6 +234,9 @@ The web UI (Finnish or English, following the browser; switch at the top right) 
   confirmed prices: mean error 1–3 days ahead next to a naive guess (the same hour a week
   earlier), how often the actual price fell inside P10–P90, and how often the forecast's
   cheapest hours were the day's truly cheapest. It fills up day by day.
+- The **Prices** chart shows days 1–3 hourly and days 4–5 as night (00–08), day (08–16)
+  and evening (16–24) means with their P10–P90 range, in the site time zone. A lead day the
+  model was not accepted for, or a block the weather run does not fully cover, is left out.
 - **Production**: Fingrid wind, solar and consumption forecasts and realised values, the
   net load, and power plant outages (ENTSO-E) with the nuclear capacity they take out.
 - **Status**: data source freshness and failures, installed models, recent forecast runs.

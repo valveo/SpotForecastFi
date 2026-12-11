@@ -34,6 +34,11 @@ export function dayTime(v: string | number | Date): string {
   return dtf({ weekday: "short", hour: "2-digit", minute: "2-digit" }).format(toDate(v));
 }
 
+/** Weekday and date, e.g. "la 13.12." */
+export function weekdayDate(v: string | number | Date): string {
+  return dtf({ weekday: "short", day: "numeric", month: "numeric" }).format(toDate(v));
+}
+
 export function time(v: string | number | Date): string {
   return dtf({ hour: "2-digit", minute: "2-digit" }).format(toDate(v));
 }
