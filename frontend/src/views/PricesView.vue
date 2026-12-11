@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ChartLegend from "@/components/ChartLegend.vue";
 import EChart from "@/components/EChart.vue";
 import LoadState from "@/components/LoadState.vue";
@@ -45,7 +45,15 @@ function high(p: TimelineItem): number | null {
   return total.value ? (p.total?.high_gross ?? null) : p.high_snt_kwh;
 }
 
-const now = computed(() => data.value?.loadedAt ?? Date.now());
+// A ticking clock: the data reloads only every few minutes, but the current
+// 15-minute slot must change on time.
+const clock = ref(Date.now());
+let clockTimer: number | undefined;
+onMounted(() => {
+  clockTimer = window.setInterval(() => (clock.value = Date.now()), 15000);
+});
+onBeforeUnmount(() => window.clearInterval(clockTimer));
+const now = computed(() => Math.max(clock.value, data.value?.loadedAt ?? 0));
 const current = computed(() => at(items.value, now.value));
 const next = computed(() => {
   const c = current.value;
