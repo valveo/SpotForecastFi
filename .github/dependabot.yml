@@ -9,3 +9,10 @@ updates:
   - package-ecosystem: uv
     directory: /
     schedule: {interval: monthly}
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule: {interval: monthly}
+    groups:
+      # One monthly PR for the web UI's build tools instead of one per package.
+      frontend:
+        patterns: ["*"]

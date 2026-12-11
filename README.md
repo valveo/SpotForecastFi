@@ -8,7 +8,7 @@ Project plan: [PLAN.md](PLAN.md).
 ## Status
 
 Data collection (phases 0 to 2), backtesting and baselines (phase 3), the WeatherModel
-and the forecast service with its API, web page and Home Assistant sensor (phase 4) are
+and the forecast service with its API, web UI and Home Assistant sensor (phase 4) are
 in place, including the total price from your own price profile and signed prebuilt
 model releases (phase 5).
 
@@ -20,7 +20,7 @@ model releases (phase 5).
 | `collector` | Every 15 min: imports archived forecasts, fetches actual wind, consumption and production from Fingrid and day-ahead prices (FI, SE1, SE3, EE) and generation unit outages (hourly) from ENTSO-E, FI and EE prices also from Elering (fallback), and the newest ECMWF IFS weather run from Open-Meteo |
 | `model-updater` | At start and daily: installs signed prebuilt models from GitHub Releases into the `models` volume |
 | `forecaster` | At :07 every hour: forecasts the hours after the last confirmed price, up to 72 h ahead |
-| `api` | REST API, web page and Home Assistant sensor, on `127.0.0.1:8000` by default |
+| `api` | REST API, web UI and Home Assistant sensor, on `127.0.0.1:8000` by default |
 
 ### Why the archiver first?
 
@@ -197,21 +197,41 @@ attach the archive to a new release; the workflow signs it. Prefer a model train
 ENTSO-E prices for a public release: `manifest.json` lists the price sources it was
 trained on, and `package-model` warns about any other source.
 
-### Forecast, API and web page
+### Forecast, API and web UI
 
 The `forecaster` uses the newest signed release model that loads, then your own local
 models, or the one directory named by `MODEL_DIR`. Without a model, or when weather data is missing, it falls back to
 the four-week median baseline and marks those hours `degraded`, so the API always has
-something to show. Open `http://127.0.0.1:8000/` for the chart; the API docs are at `/docs`.
+something to show. Open `http://127.0.0.1:8000/` for the web UI; the API docs are at `/docs`.
+
+The web UI (Finnish or English, following the browser; switch at the top right) has five views:
+
+- **Prices**: confirmed prices and the 72 h forecast with its P10–P90 range, the price now,
+  the cheapest 1–6 h periods and an hourly table; spot or total price.
+- **Accuracy**: how the forecasts made before the day-ahead auction did against the
+  confirmed prices: mean error 1–3 days ahead next to a naive guess (the same hour a week
+  earlier), how often the actual price fell inside P10–P90, and how often the forecast's
+  cheapest hours were the day's truly cheapest. It fills up day by day.
+- **Production**: Fingrid wind, solar and consumption forecasts and realised values, the
+  net load, and power plant outages (ENTSO-E) with the nuclear capacity they take out.
+- **Status**: data source freshness and failures, installed models, recent forecast runs.
+- **Price profile**: your own price components, see below.
+
+The pages use hash routes (`/#/accuracy`), so the UI also works behind a reverse proxy
+under a sub-path.
 
 | Endpoint | Content |
 |---|---|
 | `GET /health` | `ok`, or `degraded` when the newest forecast is over 3 h old or no confirmed price covers the current time; active model, data freshness |
 | `GET /api/v1/prices?start=&end=&area=FI` | Confirmed prices, native resolution (15 min since Oct 2025), ISO 8601 with offset, at most 31 days |
 | `GET /api/v1/forecast?hours=72` | Newest forecast per hour, P50 with P10/P90 band |
-| `GET /api/v1/timeline?hours=72` | Confirmed prices followed by forecast hours; `state` is `confirmed`, `forecast`, `stale`, `degraded` or `unavailable` |
+| `GET /api/v1/timeline?hours=72&past_hours=0` | Confirmed prices followed by forecast hours; `state` is `confirmed`, `forecast`, `stale`, `degraded` or `unavailable` |
 | `GET /api/v1/cheap-periods?hours=3&within=48&count=3` | Cheapest non-overlapping blocks, time-weighted |
 | `GET /api/v1/ha/sensor?hours=3` | Compact payload for Home Assistant |
+| `GET /api/v1/metrics?days=30` | Realised accuracy per lead day (1–3), naive reference, P10–P90 coverage, cheapest-hours hit rate, hourly lead-1 series |
+| `GET /api/v1/production/forecast?hours=72&past_hours=24` | Wind, solar and consumption forecasts and realised values, net load, unavailable nuclear MW; hourly |
+| `GET /api/v1/outages?days=14` | Generation outages (ENTSO-E A80) in FI that apply now or within `days` |
+| `GET /api/v1/status` | Data source freshness and failures (no error texts), price coverage, models, recent forecast runs |
 | `GET /api/v1/tariff-profile` | Your price profile (current version) |
 | `PUT /api/v1/tariff-profile` | Save a new version; needs `Authorization: Bearer <ADMIN_TOKEN>` |
 
@@ -231,7 +251,7 @@ closed from the internet: the API has no authentication.
 
 ### Price profile (total price)
 
-Open `http://127.0.0.1:8000/settings` and enter, in c/kWh, your contract's retail margin,
+Open **Price profile** in the web UI (`http://127.0.0.1:8000/#/settings`) and enter, in c/kWh, your contract's retail margin,
 the transfer fee (one price or local-time windows such as night 22:00-07:00 or a winter
 weekday rate), the electricity tax and the VAT rate, and for each fee whether the value
 you entered includes VAT. Nothing is looked up for you, and an empty field is not taken
@@ -321,6 +341,19 @@ uv run pytest                      # database tests are skipped without TEST_DAT
 TEST_DATABASE_URL=postgresql+psycopg://postgres:pw@localhost:5432/spot_test uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
+
+The web UI is in `frontend/` (Vue 3, TypeScript, Vite, ECharts; Node 22). The Docker image
+builds it; for a source install or UI work:
+
+```sh
+cd frontend
+npm ci
+npm run dev        # http://localhost:5173, proxies /api to SPOTFORECAST_API (default http://127.0.0.1:8000)
+npm run build      # type check, then build into spotforecast/web/ui, which the API serves
+npm test
+```
+
+Without a build, `/` explains how to make one; the API itself works either way.
 
 ## Data sources and terms
 
