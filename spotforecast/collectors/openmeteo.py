@@ -74,6 +74,27 @@ class RunNotAvailableError(OpenMeteoError):
     """The requested model run is not (yet) published or not archived."""
 
 
+class QuotaExceededError(OpenMeteoError):
+    """The API's hourly or daily request limit is used up; retrying now will not help.
+
+    The free API counts a request as several calls (one per location, more for many
+    variables or long ranges), so a long backfill reaches the daily limit.
+    """
+
+    def __init__(self, scope: str, reason: str) -> None:
+        super().__init__(f"Open-Meteo {scope} request limit reached: {reason}")
+        self.scope = scope
+
+
+def quota_scope(response: httpx.Response) -> str:
+    """'minutely', 'hourly' or 'daily' from a 429 answer's reason (minutely if unknown)."""
+    reason = _reason(response).lower()
+    for scope in ("daily", "hourly"):
+        if scope in reason:
+            return scope
+    return "minutely"
+
+
 @dataclass(frozen=True)
 class WeatherValue:
     location: str
@@ -211,8 +232,14 @@ class OpenMeteoClient:
                     raise OpenMeteoError(f"network error: {exc.__class__.__name__}") from exc
                 self._sleep(self._backoff_base_s * 2 ** (attempt - 1))
                 continue
+            if response.status_code == 429:
+                scope = quota_scope(response)
+                if scope != "minutely":
+                    raise QuotaExceededError(scope, _reason(response))
             if response.status_code in RETRY_STATUSES and attempt < self._max_attempts:
                 delay = self._backoff_base_s * 2 ** (attempt - 1)
+                if response.status_code == 429:
+                    delay = max(delay, 60.0)  # the per-minute limit clears within a minute
                 log.warning("Open-Meteo HTTP %s, retry in %.0f s", response.status_code, delay)
                 self._sleep(delay)
                 continue

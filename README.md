@@ -96,6 +96,22 @@ docker compose run --rm collector backfill --since 2023-01-01 --only prices
 docker compose run --rm collector backfill --since 2023-01-01 --only outages
 ```
 
+The free Open-Meteo API allows 10 000 calls a day and counts one weather run for 11
+locations as about 11 calls, so weather history takes several days. By default the
+backfill makes at most 600 weather requests per UTC day (leaving room for live
+collection) and then stops; run the same command again the next day to continue (runs
+already stored cost nothing). Or let it run unattended until done:
+
+```sh
+docker compose run -d --name weather-backfill collector backfill --since 2024-04-01 \
+  --only weather --wait-for-quota
+docker logs -f weather-backfill
+```
+
+`--weather-runs-per-day 0` removes the cap (with an API key, for example). When the API
+reports its hourly or daily limit the backfill stops cleanly instead of marking runs
+failed, or waits for the limit to reset with `--wait-for-quota`.
+
 Weather history comes from Open-Meteo Single Runs (ECMWF IFS from 14 Mar 2024), the 00 and
 12 UTC runs by default. Each run is stored with its initialisation time and, for history,
 an availability time of initialisation + 6 h, so backtests only see runs that were
