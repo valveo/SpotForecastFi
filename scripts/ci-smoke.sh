@@ -26,7 +26,7 @@ docker compose up --no-build --exit-code-from migrate db migrate
 docker compose up -d --wait --no-build db
 docker compose run --rm --no-deps forecaster forecast --once
 docker compose up -d --no-build --no-deps api
-for i in $(seq 30); do curl -fsS http://127.0.0.1:8000/health && break; sleep 2; done
+for i in $(seq 30); do curl -fsS http://127.0.0.1:8000/health && echo && break; sleep 2; done
 curl -fsS "http://127.0.0.1:8000/api/v1/timeline?hours=24" > /dev/null
 curl -fsS http://127.0.0.1:8000/ | grep -q SpotForecastFi
 # The built web UI is in the image: its script asset must be served.
