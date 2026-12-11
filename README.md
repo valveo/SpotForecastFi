@@ -5,12 +5,41 @@ zone, built mainly for steering consumption (hot water, EV charging, heating): t
 to find the cheap and expensive periods ahead, not to hit every price exactly.
 Project plan: [PLAN.md](PLAN.md).
 
+![Prices view: confirmed prices, the hourly forecast for days 1-3 with its P10-P90 range, days 4-5 as 8-hour means and the cheapest 3-hour period](docs/screenshots/prices.png)
+
+<details>
+<summary>More screenshots</summary>
+
+Total price with your own margin, transfer, electricity tax and VAT, with a per-hour
+breakdown:
+
+![Total price view with a tooltip breaking the price down](docs/screenshots/prices-total.png)
+
+Accuracy of the forecasts made before the day-ahead auction:
+
+![Accuracy view: confirmed price vs. the forecast made the day before, mean error per lead day](docs/screenshots/accuracy.png)
+
+Fingrid wind, solar and consumption, net load and nuclear outages:
+
+![Production view: wind, solar and consumption forecasts, net load and power plant outages](docs/screenshots/production.png)
+
+</details>
+
+The screenshots use synthetic data.
+
 ## Status
 
-Data collection (phases 0 to 2), backtesting and baselines (phase 3), the WeatherModel
-and the forecast service with its API, web UI and Home Assistant sensor (phase 4) are
-in place, including the total price from your own price profile and signed prebuilt
-model releases (phase 5).
+The MVP (PLAN.md phases 0 to 6) is in place:
+
+- Data collection: Fingrid forecasts and realised values, day-ahead prices and generation
+  outages from ENTSO-E (primary) with Elering as the FI/EE price fallback, and ECMWF IFS
+  weather runs from Open-Meteo.
+- Backtesting against baselines, and the WeatherModel: LightGBM quantile models (P10, P50,
+  P90) that forecast up to five days ahead, accepted per lead day.
+- The forecast service with its REST API, the web UI (Vue 3, Finnish and English) and a
+  Home Assistant sensor, including the total price from your own price profile and VAT.
+- Signed prebuilt model releases that new installations fetch automatically.
+- Docker images for amd64 and arm64 on GHCR.
 
 | Service | Role |
 |---|---|
@@ -50,10 +79,24 @@ You need Docker with Docker Compose and your own API credentials:
 ```sh
 git clone https://github.com/valveo/SpotForecastFi.git
 cd SpotForecastFi
-cp .env.example .env        # set FINGRID_API_KEY, ENTSOE_API_TOKEN, POSTGRES_PASSWORD, API_DB_PASSWORD
-docker compose up -d --build
-docker compose logs -f archiver
+cp .env.example .env        # set FINGRID_API_KEY, ENTSOE_API_TOKEN, POSTGRES_PASSWORD, API_DB_PASSWORD, ADMIN_TOKEN
+docker compose up -d --build   # builds from source; see "Image versions" for prebuilt images
+docker compose logs -f collector
 ```
+
+Then open http://127.0.0.1:8000/ for the web UI (API docs at `/docs`). The API listens on
+`127.0.0.1` only by default; to reach it from other machines on your network (Home
+Assistant, a phone), set `API_BIND=0.0.0.0` in `.env` and run `docker compose up -d`
+again. The API has no login for reading, so do not expose it to the internet without a
+reverse proxy that adds one. `ADMIN_TOKEN` is needed to save settings in the UI (price
+profile, VAT table, time zone); without it they are read-only.
+
+Forecasts start once there is a model and some data: `model-updater` installs the newest
+signed release model, and until then (or without weather data) the forecaster shows the
+four-week median baseline, marked `degraded`. No public model has been released yet (it
+waits for enough ENTSO-E and weather history), so for now train your own (see
+WeatherModel below) or use the baseline. Fetch the price and weather history (below)
+for the baselines, backtests and your own training.
 
 Check the state:
 
@@ -72,9 +115,9 @@ exit with status 1 if any enabled source or chunk failed, so they can be scripte
 
 #### Image versions
 
-`docker compose up -d` without `--build` pulls `ghcr.io/valveo/spotforecastfi:latest`,
-the newest release (a `vX.Y.Z` tag). Before the first release, or to follow `main`, set
-`SPOTFORECAST_VERSION=edge` in `.env`. To pin a release, set for example
+`docker compose up -d` without `--build` pulls `ghcr.io/valveo/spotforecastfi:latest`
+(amd64 and arm64), the newest release (a `vX.Y.Z` tag). There is no release yet: until
+there is, or to follow `main`, set `SPOTFORECAST_VERSION=edge` in `.env`. To pin a release, set for example
 `SPOTFORECAST_VERSION=0.1`.
 
 The archive is stored in the named volume `archive`:
@@ -229,14 +272,14 @@ something to show. Open `http://127.0.0.1:8000/` for the web UI; the API docs ar
 The web UI (Finnish or English, following the browser; switch at the top right) has five views:
 
 - **Prices**: confirmed prices and the 72 h forecast with its P10–P90 range, the price now,
-  the cheapest 1–6 h periods and an hourly table; spot or total price.
+  the cheapest 1–6 h periods and an hourly table; spot or total price, spot with or
+  without VAT. Days 1–3 are shown hourly and days 4–5 as night (00–08), day (08–16)
+  and evening (16–24) means with their P10–P90 range, in the site time zone. A lead day the
+  model was not accepted for, or a block the weather run does not fully cover, is left out.
 - **Accuracy**: how the forecasts made before the day-ahead auction did against the
   confirmed prices: mean error 1–3 days ahead next to a naive guess (the same hour a week
   earlier), how often the actual price fell inside P10–P90, and how often the forecast's
   cheapest hours were the day's truly cheapest. It fills up day by day.
-- The **Prices** chart shows days 1–3 hourly and days 4–5 as night (00–08), day (08–16)
-  and evening (16–24) means with their P10–P90 range, in the site time zone. A lead day the
-  model was not accepted for, or a block the weather run does not fully cover, is left out.
 - **Production**: Fingrid wind, solar and consumption forecasts and realised values, the
   net load, and power plant outages (ENTSO-E) with the nuclear capacity they take out.
 - **Status**: data source freshness and failures, installed models, recent forecast runs.
@@ -363,10 +406,20 @@ Restore the same way with `tar xzf archive-<date>.tar.gz -C /data`.
 
 ### Configuration
 
-See [.env.example](.env.example). The main settings are `FINGRID_API_KEY`,
-`POSTGRES_PASSWORD`, `API_DB_PASSWORD`, `API_BIND`, `API_PORT`, `ADMIN_TOKEN`, `MODEL_DIR`, `ARCHIVE_DATASETS`, `ARCHIVE_INTERVAL_MINUTES` and
-`ARCHIVE_RETENTION_DAYS` (0 keeps everything; keep it at 0 until the data has been
-imported into the database).
+See [.env.example](.env.example) for every setting with its default. The main ones:
+
+| Setting | Purpose |
+|---|---|
+| `FINGRID_API_KEY` | Fingrid open data key (archiver and collector) |
+| `ENTSOE_API_TOKEN` | ENTSO-E security token; prices and outages from ENTSO-E are skipped without it |
+| `ELERING_ENABLED` | FI/EE prices from Elering as a fallback (default `true`) |
+| `OPEN_METEO_API_KEY` | Optional, for the commercial Open-Meteo API |
+| `POSTGRES_PASSWORD`, `API_DB_PASSWORD` | Database owner and the API's read-mostly role |
+| `ADMIN_TOKEN` | Bearer token for saving the price profile, VAT table and settings |
+| `API_BIND`, `API_PORT` | Where the API and web UI listen (default `127.0.0.1:8000`) |
+| `SPOTFORECAST_VERSION` | Image tag: `latest`, `edge` or a release such as `0.1` |
+| `MODEL_UPDATES`, `MODEL_PIN`, `MODEL_REPO`, `MODEL_DIR` | Prebuilt model fetching, see above |
+| `ARCHIVE_DATASETS`, `ARCHIVE_INTERVAL_MINUTES`, `ARCHIVE_RETENTION_DAYS` | Fingrid archive; retention 0 keeps everything (keep it at 0 until the data has been imported into the database) |
 
 Each container gets only the settings and secrets it needs. `docker-compose.yml`
 passes them one by one instead of sharing the whole `.env`. The archiver never sees the
