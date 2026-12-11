@@ -521,6 +521,7 @@ class Collector:
         *,
         weather_runs_per_day: int | None = None,
         wait_for_quota: bool = False,
+        newest_first: bool = False,
     ) -> list[str]:
         """Fetch history in chunks. Safe to rerun: every write is idempotent.
 
@@ -529,7 +530,9 @@ class Collector:
         `weather_runs_per_day` caps weather requests per UTC day, leaving room in the
         Open-Meteo quota for live collection; at the cap, or when the API reports its
         hourly or daily limit, the backfill waits for the next period if
-        `wait_for_quota`, otherwise stops and reports where to continue.
+        `wait_for_quota`, otherwise stops and reports where to continue. With
+        `newest_first` weather runs are fetched from the latest back, so recent history
+        is usable for training before the oldest runs arrive.
         """
         start, end = local_day_start(since), local_day_start(until)
         failures: list[str] = []
@@ -560,6 +563,8 @@ class Collector:
             runs = run_times(
                 start, min(end, last_run + timedelta(seconds=1)), self.settings.weather_backfill_run_hours
             )
+            if newest_first:
+                runs.reverse()
             failures += self._backfill_weather(runs, weather_runs_per_day, wait_for_quota)
         if "outages" in what:
             if self.entsoe is None:
