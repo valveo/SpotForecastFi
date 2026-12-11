@@ -56,12 +56,14 @@ def batches(rows: list, size: int = UPSERT_BATCH_ROWS):
 
 
 API_ROLE = "spotforecast_api"
-# The only tables the API may change.
-WRITABLE_TABLES = ("tariff_profiles",)
+# The only tables the API may change (the settings page saves them).
+WRITABLE_TABLES = ("tariff_profiles", "dated_rates", "site_settings")
+# Tables whose rows the API may also delete (a dated rate list is replaced as a whole).
+DELETABLE_TABLES = ("dated_rates",)
 
 
 def ensure_api_role(engine: Engine, password: str, role: str = API_ROLE) -> None:
-    """Create or update the API's login role: read everything, write only the price profile.
+    """Create or update the API's login role: read everything, write only the user's settings.
 
     SELECT on every current table, and by default on tables later migrations
     add; INSERT and UPDATE only on WRITABLE_TABLES (the settings page saves the
@@ -91,7 +93,15 @@ def ensure_api_role(engine: Engine, password: str, role: str = API_ROLE) -> None
             statements.append(
                 sql.SQL("GRANT INSERT, UPDATE ON {} TO {}").format(sql.Identifier(table), ident)
             )
-            seq = conn.exec_driver_sql("SELECT pg_get_serial_sequence(%s, 'id')", (table,)).scalar()
+            if table in DELETABLE_TABLES:
+                statements.append(sql.SQL("GRANT DELETE ON {} TO {}").format(sql.Identifier(table), ident))
+            has_id = conn.exec_driver_sql(
+                "SELECT 1 FROM information_schema.columns WHERE table_name = %s AND column_name = 'id'",
+                (table,),
+            ).first()
+            seq = (
+                has_id and conn.exec_driver_sql("SELECT pg_get_serial_sequence(%s, 'id')", (table,)).scalar()
+            )
             if seq:
                 statements.append(sql.SQL("GRANT USAGE ON SEQUENCE {} TO {}").format(sql.SQL(seq), ident))
         with raw.cursor() as cur:

@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 import numpy as np
 import pandas as pd
 
-TZ = "Europe/Helsinki"
+DEFAULT_TZ = "Europe/Helsinki"
 DECISION_RULE = (
     "Lead N uses the newest forecast issued before 12:00 Finnish time N days before delivery "
     "(the day-ahead auction closes at 13:00)."
@@ -34,11 +34,14 @@ def summarise(
     forecasts: list[dict],
     start: datetime,
     cheapest_hours: int = 3,
+    tz: str = DEFAULT_TZ,
 ) -> dict:
     """Accuracy per lead day, cheapest-hours hit rate and the hourly lead-1 series.
 
     `actuals` must reach back 7 days before `start`: the same hour a week earlier
-    is the naive reference every model should beat.
+    is the naive reference every model should beat. Days (daily rows and the
+    cheapest hours of each day) are calendar days in `tz`, the site's time zone;
+    a DST day there has 23 or 25 hours.
     """
     actual = pd.Series(
         {pd.Timestamp(r["valid_from"]).tz_convert(UTC): r["price_eur_mwh"] / 10 for r in actuals},
@@ -67,7 +70,7 @@ def summarise(
     if frame.empty:
         return empty
     frame["error"] = frame["p50"] - frame["actual"]
-    frame["day"] = frame["valid_from"].dt.tz_convert(TZ).dt.date
+    frame["day"] = frame["valid_from"].dt.tz_convert(tz).dt.date
 
     leads = []
     for lead, g in frame.groupby("lead_days"):
@@ -90,8 +93,8 @@ def summarise(
     lead1 = frame[frame["lead_days"] == 1].sort_values("valid_from")
     daily, regrets, hits = [], [], []
     for day, g in lead1.groupby("day"):
-        midnight = pd.Timestamp(day).tz_localize(TZ)
-        next_midnight = pd.Timestamp(day + timedelta(days=1)).tz_localize(TZ)
+        midnight = pd.Timestamp(day).tz_localize(tz)
+        next_midnight = pd.Timestamp(day + timedelta(days=1)).tz_localize(tz)
         expected = int((next_midnight - midnight) / pd.Timedelta(hours=1))  # 23 or 25 on DST days
         entry = {"date": day.isoformat(), "hours": len(g), "mae": _round(g["error"].abs().mean())}
         if len(g) == expected and len(g) >= cheapest_hours:
