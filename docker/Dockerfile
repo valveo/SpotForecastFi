@@ -3,7 +3,7 @@
 
 # The web UI (frontend/, Vue + Vite). Built once on the build machine's own
 # platform: the output is static files, the same for amd64 and arm64.
-FROM --platform=$BUILDPLATFORM node:22-trixie-slim AS ui
+FROM --platform=$BUILDPLATFORM node:25-trixie-slim AS ui
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
