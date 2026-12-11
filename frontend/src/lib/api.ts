@@ -178,7 +178,8 @@ export interface TariffInput {
   margin_snt_kwh: number | null;
   electricity_tax_snt_kwh: number | null;
   transfer_default_snt_kwh: number | null;
-  vat_rate: number | null;
+  /** Deprecated: VAT comes from /api/v1/rates/vat. */
+  vat_rate?: number | null;
   transfer_rules: TransferRule[];
   includes_vat: { margin: boolean; electricity_tax: boolean; transfer: boolean };
 }

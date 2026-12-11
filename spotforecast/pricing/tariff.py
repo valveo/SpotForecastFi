@@ -1,10 +1,13 @@
-"""The user's own price profile: retail margin, transfer fee, electricity tax and VAT.
+"""The user's own price profile: retail margin, transfer fee and electricity tax.
 
-All inputs are c/kWh entered by the user; nothing is looked up. Values marked as
-VAT-inclusive are normalised to VAT-exclusive by dividing by (1 + VAT/100), and VAT is
-added once to the VAT-exclusive total. The transfer fee can follow local-time rules
-(Europe/Helsinki) on a 15-minute grid; rules may not overlap, and time not covered by a
-rule uses the default transfer fee. The profile never changes spot prices or forecasts.
+All inputs are c/kWh entered by the user; nothing is looked up. VAT is not part of
+the profile: it comes from the dated VAT rates (pricing.rates), at the rate in force
+at each period's start. Values marked as VAT-inclusive are normalised to
+VAT-exclusive with that rate, and VAT is added once to the VAT-exclusive total
+(also to a negative total unless the site setting turns that off). The transfer fee
+can follow local-time rules (Europe/Helsinki) on a 15-minute grid; rules may not
+overlap, and time not covered by a rule uses the default transfer fee. The profile
+never changes spot prices or forecasts.
 """
 
 from __future__ import annotations
@@ -18,6 +21,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from spotforecast.pricing.rates import DatedRates, vat_amount
 
 HELSINKI = ZoneInfo("Europe/Helsinki")
 SLOT = timedelta(minutes=15)
@@ -101,6 +106,8 @@ class TariffInput(BaseModel):
     electricity_tax_snt_kwh: NonNegativeFee | None = None
     transfer_default_snt_kwh: NonNegativeFee | None = None
     transfer_rules: list[TransferRule] = Field(default_factory=list, max_length=24)
+    # Deprecated and ignored: VAT now comes from the dated VAT rates. Still accepted
+    # (and kept in old rows) so older clients do not break.
     vat_rate: Annotated[float, Field(ge=0, lt=100, allow_inf_nan=False)] | None = None
     includes_vat: dict[str, bool] = Field(default_factory=dict)
     valid_from: datetime | None = None
@@ -164,7 +171,6 @@ class Profile:
             "margin_snt_kwh": d.margin_snt_kwh,
             "electricity_tax_snt_kwh": d.electricity_tax_snt_kwh,
             "transfer_default_snt_kwh": d.transfer_default_snt_kwh,
-            "vat_rate": d.vat_rate,
         }
         return [k for k, v in fields.items() if v is None]
 
@@ -172,45 +178,55 @@ class Profile:
     def complete(self) -> bool:
         return not self.missing
 
-    def _net(self, component: str, value: float) -> float:
-        vat = self.data.vat_rate or 0.0
-        return value / (1 + vat / 100) if self.data.includes_vat.get(component, False) else value
+    def _net(self, component: str, value: float, vat_rate: float) -> float:
+        return value / (1 + vat_rate / 100) if self.data.includes_vat.get(component, False) else value
 
     @cached_property
     def _rules(self) -> list[tuple[TransferRule, int, int]]:
         return [(r, *r.slots()) for r in self.data.transfer_rules]
 
-    def transfer_net_at(self, local: datetime) -> float:
+    def transfer_net_at(self, local: datetime, vat_rate: float) -> float:
         """VAT-exclusive transfer fee for the 15-minute slot starting at `local` (Helsinki time)."""
         slot = local.hour * 4 + local.minute // 15
         today, yesterday = local.date(), local.date() - timedelta(days=1)
         for rule, s, e in self._rules:
             for day, offset in ((today, 0), (yesterday, SLOTS_PER_DAY)):
                 if DAYS[day.weekday()] in rule.days and day.month in rule.months and s <= slot + offset < e:
-                    return self._net("transfer", rule.price)
-        return self._net("transfer", self.data.transfer_default_snt_kwh or 0.0)
+                    return self._net("transfer", rule.price, vat_rate)
+        return self._net("transfer", self.data.transfer_default_snt_kwh or 0.0, vat_rate)
 
-    def transfer_segments(self, start: datetime, end: datetime) -> list[tuple[datetime, datetime, float]]:
-        """Split [start, end) at tariff boundaries: (from, to, VAT-exclusive transfer fee)."""
+    def transfer_segments(
+        self, start: datetime, end: datetime, vat: DatedRates
+    ) -> list[tuple[datetime, datetime, float]]:
+        """Split [start, end) at tariff boundaries: (from, to, VAT-exclusive transfer fee).
+
+        A fee entered with VAT is made VAT-exclusive with the rate in force at each slot.
+        """
         segments: list[tuple[datetime, datetime, float]] = []
+        rates: list[float | None] = []
         t = start
         while t < end:
             nxt = min(t + SLOT, end)
-            fee = self.transfer_net_at(t.astimezone(HELSINKI))
-            if segments and math.isclose(segments[-1][2], fee) and segments[-1][1] == t:
+            rate = vat.at(t)
+            fee = self.transfer_net_at(t.astimezone(HELSINKI), rate or 0.0)
+            # A segment never spans a VAT change, so its start's rate holds for all of it.
+            if segments and math.isclose(segments[-1][2], fee) and segments[-1][1] == t and rates[-1] == rate:
                 segments[-1] = (segments[-1][0], nxt, fee)
             else:
                 segments.append((t, nxt, fee))
+                rates.append(rate)
             t = nxt
         return segments
 
-    def breakdown(self, spot_snt: float, transfer_net: float) -> dict[str, float]:
+    def breakdown(
+        self, spot_snt: float, transfer_net: float, vat_rate: float, vat_on_negative: bool = True
+    ) -> dict[str, float]:
         """Components in c/kWh for one spot price and a (time-weighted) transfer fee."""
         d = self.data
-        margin = self._net("margin", d.margin_snt_kwh or 0.0)
-        tax = self._net("electricity_tax", d.electricity_tax_snt_kwh or 0.0)
+        margin = self._net("margin", d.margin_snt_kwh or 0.0, vat_rate)
+        tax = self._net("electricity_tax", d.electricity_tax_snt_kwh or 0.0, vat_rate)
         total_net = spot_snt + margin + transfer_net + tax
-        vat = total_net * (d.vat_rate or 0.0) / 100
+        vat = vat_amount(total_net, vat_rate, vat_on_negative)
         return {
             "spot": spot_snt,
             "margin": margin,
@@ -219,23 +235,32 @@ class Profile:
             "vat": vat,
             "total_net": total_net,
             "total_gross": total_net + vat,
+            "vat_rate": vat_rate,
         }
 
-    def gross(self, spot_snt: float, transfer_net: float) -> float:
-        return self.breakdown(spot_snt, transfer_net)["total_gross"]
+    def gross(
+        self, spot_snt: float, transfer_net: float, vat_rate: float, vat_on_negative: bool = True
+    ) -> float:
+        return self.breakdown(spot_snt, transfer_net, vat_rate, vat_on_negative)["total_gross"]
 
 
-def mean_transfer(profile: Profile, start: datetime, end: datetime) -> float:
-    segs = profile.transfer_segments(start, end)
+def mean_transfer(profile: Profile, start: datetime, end: datetime, vat: DatedRates) -> float:
+    segs = profile.transfer_segments(start, end, vat)
     total = sum((b - a).total_seconds() for a, b, _ in segs)
     return sum((b - a).total_seconds() * fee for a, b, fee in segs) / total
 
 
 class ProfileHistory:
-    """All versions of a profile; a period uses the version valid at its start."""
+    """All versions of a profile; a period uses the version valid at its start.
 
-    def __init__(self, versions: list[Profile]):
+    Also carries what turns a VAT-exclusive total into one with VAT: the dated VAT
+    rates and whether VAT applies to a negative total.
+    """
+
+    def __init__(self, versions: list[Profile], vat: DatedRates | None = None, vat_on_negative: bool = True):
         self.versions = sorted(versions, key=lambda p: p.valid_from)
+        self.vat = vat if vat is not None else DatedRates([])
+        self.vat_on_negative = vat_on_negative
 
     @property
     def current(self) -> Profile | None:

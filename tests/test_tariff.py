@@ -7,10 +7,12 @@ from sqlalchemy import text
 
 from spotforecast.api.app import cheapest_periods, create_app
 from spotforecast.pricing import store
+from spotforecast.pricing.rates import DatedRates, Rate, default_vat_rows
 from spotforecast.pricing.tariff import EPOCH, Profile, ProfileHistory, TariffInput, mean_transfer
 from tests.conftest import needs_db
 
 NIGHT = {"name": "night", "price": 1.0, "start": "22:00", "end": "07:00"}
+VAT = DatedRates([Rate(EPOCH, 25.5)])
 
 
 def profile(**kw) -> Profile:
@@ -28,7 +30,7 @@ def utc(s: str) -> datetime:
 
 
 def test_sum_of_components_and_vat_added_once():
-    b = profile().breakdown(10.0, 3.0)
+    b = profile().breakdown(10.0, 3.0, 25.5)
     assert b["total_net"] == pytest.approx(10 + 0.5 + 3 + 2)
     assert b["vat"] == pytest.approx(15.5 * 0.255)
     assert b["total_gross"] == pytest.approx(b["total_net"] + b["vat"])
@@ -38,19 +40,21 @@ def test_sum_of_components_and_vat_added_once():
 
 def test_vat_inclusive_inputs_are_normalised():
     p = profile(margin_snt_kwh=1.255, includes_vat={"margin": True, "transfer": True})
-    b = p.breakdown(0.0, p.transfer_net_at(utc("2026-01-05T12:00:00")))
+    b = p.breakdown(0.0, p.transfer_net_at(utc("2026-01-05T12:00:00"), 25.5), 25.5)
     assert b["margin"] == pytest.approx(1.0)
     assert b["transfer"] == pytest.approx(3.0 / 1.255)
     # Entering the gross value back gives it back: VAT is not added twice.
     assert b["margin"] * 1.255 == pytest.approx(1.255)
 
 
-def test_negative_spot_is_kept():
-    b = profile(margin_snt_kwh=0.0, electricity_tax_snt_kwh=0.0, transfer_default_snt_kwh=0.0).breakdown(
-        -5.0, 0.0
-    )
-    assert b["total_net"] == pytest.approx(-5.0)
-    assert b["total_gross"] < b["total_net"]  # VAT on a negative total is negative, as computed
+def test_negative_spot_is_kept_and_vat_on_negative_is_a_setting():
+    p = profile(margin_snt_kwh=0.0, electricity_tax_snt_kwh=0.0, transfer_default_snt_kwh=0.0)
+    b = p.breakdown(-2.0, 0.0, 25.5)
+    assert b["total_net"] == pytest.approx(-2.0)
+    assert b["total_gross"] == pytest.approx(-2.51)  # default: VAT applies to a negative total
+    off = p.breakdown(-2.0, 0.0, 25.5, vat_on_negative=False)
+    assert off["vat"] == 0.0 and off["total_gross"] == pytest.approx(-2.0)
+    assert p.breakdown(2.0, 0.0, 25.5, vat_on_negative=False)["total_gross"] == pytest.approx(2.51)
 
 
 def test_missing_values_are_not_zero():
@@ -93,14 +97,14 @@ def test_overlapping_rules_are_rejected():
 def test_day_night_and_dst():
     p = profile(transfer_rules=[NIGHT])
     # Winter (UTC+2): 06:00 local is night, 07:00 local is day.
-    assert p.transfer_net_at(utc("2026-01-05T04:00:00").astimezone(_hel())) == 1.0
-    assert p.transfer_net_at(utc("2026-01-05T05:00:00").astimezone(_hel())) == 3.0
+    assert p.transfer_net_at(utc("2026-01-05T04:00:00").astimezone(_hel()), 25.5) == 1.0
+    assert p.transfer_net_at(utc("2026-01-05T05:00:00").astimezone(_hel()), 25.5) == 3.0
     # Summer (UTC+3), day of the DST change: 07:00 local is 04:00 UTC.
-    assert p.transfer_net_at(utc("2026-03-29T03:00:00").astimezone(_hel())) == 1.0
-    assert p.transfer_net_at(utc("2026-03-29T04:00:00").astimezone(_hel())) == 3.0
+    assert p.transfer_net_at(utc("2026-03-29T03:00:00").astimezone(_hel()), 25.5) == 1.0
+    assert p.transfer_net_at(utc("2026-03-29T04:00:00").astimezone(_hel()), 25.5) == 3.0
     # The night of the spring change is one hour shorter: 22:00 to 07:00 is 8 hours.
     start, end = utc("2026-03-28T20:00:00"), utc("2026-03-29T06:00:00")
-    night = sum((b - a).total_seconds() for a, b, fee in p.transfer_segments(start, end) if fee == 1.0)
+    night = sum((b - a).total_seconds() for a, b, fee in p.transfer_segments(start, end, VAT) if fee == 1.0)
     assert night == 8 * 3600
 
 
@@ -115,12 +119,12 @@ def test_seasonal_weekday_rule_and_weighted_mean():
     }
     p = profile(transfer_rules=[winter_day])
     hel = _hel()
-    assert p.transfer_net_at(datetime(2026, 1, 5, 12, tzinfo=hel)) == 5.0  # Monday in January
-    assert p.transfer_net_at(datetime(2026, 1, 4, 12, tzinfo=hel)) == 3.0  # Sunday
-    assert p.transfer_net_at(datetime(2026, 6, 1, 12, tzinfo=hel)) == 3.0  # June
+    assert p.transfer_net_at(datetime(2026, 1, 5, 12, tzinfo=hel), 25.5) == 5.0  # Monday in January
+    assert p.transfer_net_at(datetime(2026, 1, 4, 12, tzinfo=hel), 25.5) == 3.0  # Sunday
+    assert p.transfer_net_at(datetime(2026, 6, 1, 12, tzinfo=hel), 25.5) == 3.0  # June
     # 06:30-07:30 local: half default, half winter day.
     start = datetime(2026, 1, 5, 6, 30, tzinfo=hel)
-    assert mean_transfer(p, start, start + timedelta(hours=1)) == pytest.approx(4.0)
+    assert mean_transfer(p, start, start + timedelta(hours=1), VAT) == pytest.approx(4.0)
 
 
 def test_cheapest_period_uses_total_and_splits_at_boundary():
@@ -138,12 +142,12 @@ def test_cheapest_period_uses_total_and_splits_at_boundary():
                 "state": "forecast",
             }
         )
-    history = ProfileHistory([profile(transfer_rules=[NIGHT])])
+    history = ProfileHistory([profile(transfer_rules=[NIGHT])], VAT)
     spot = cheapest_periods(items, 3, 1)
     total = cheapest_periods(items, 3, 1, history)
     assert spot[0]["start"] == items[0]["start"]  # all equal: earliest wins
     assert datetime.fromisoformat(total[0]["start"]).astimezone(hel).hour == 22
-    expected = profile(transfer_rules=[NIGHT]).gross(5.0, 1.0)
+    expected = profile(transfer_rules=[NIGHT]).gross(5.0, 1.0, 25.5)
     assert total[0]["mean_price_snt_kwh"] == pytest.approx(expected)
     assert total[0]["mean_price_eur_mwh"] is None
 
@@ -221,3 +225,37 @@ def test_tariff_profile_api(db):
     # Updates are off without a token.
     off = TestClient(create_app(db, clock=lambda: now, admin_token=""))
     assert off.put("/api/v1/tariff-profile", json=body, headers=auth).status_code == 403
+
+
+def test_dated_vat_rates_and_finnish_defaults():
+    table = DatedRates(default_vat_rows())
+    hel = _hel()
+    assert table.at(datetime(2012, 12, 31, tzinfo=hel)) is None
+    assert table.at(datetime(2022, 11, 30, 23, 59, tzinfo=hel)) == 24.0
+    assert table.at(datetime(2022, 12, 1, 0, 0, tzinfo=hel)) == 10.0
+    assert table.at(datetime(2023, 4, 30, 23, 59, tzinfo=hel)) == 10.0
+    assert table.at(datetime(2023, 5, 1, tzinfo=hel)) == 24.0
+    assert table.at(datetime(2024, 8, 31, 23, 45, tzinfo=hel)) == 24.0
+    assert table.at(datetime(2024, 9, 1, tzinfo=hel)) == 25.5
+    assert table.at(datetime(2030, 1, 1, tzinfo=hel)) == 25.5
+
+
+def test_cheapest_period_prices_each_piece_at_its_own_vat_rate():
+    # VAT changes from 24 % to 25.5 % at local midnight on 1.9.2024 (21:00 UTC).
+    hel = _hel()
+    base = datetime(2024, 8, 31, 22, tzinfo=hel)
+    items = [
+        {
+            "start": (base + timedelta(hours=i)).astimezone(UTC).isoformat(),
+            "end": (base + timedelta(hours=i + 1)).astimezone(UTC).isoformat(),
+            "price_eur_mwh": 100.0,
+            "state": "confirmed",
+        }
+        for i in range(4)
+    ]
+    p = profile(margin_snt_kwh=0.0, electricity_tax_snt_kwh=0.0, transfer_default_snt_kwh=0.0)
+    history = ProfileHistory([p], DatedRates(default_vat_rows()))
+    (period,) = cheapest_periods(items, 4, 1, history)
+    assert period["mean_price_snt_kwh"] == pytest.approx((2 * 12.4 + 2 * 12.55) / 4)
+    (first,) = cheapest_periods(items[:1], 1, 1, history)
+    assert first["mean_price_snt_kwh"] == pytest.approx(12.4)

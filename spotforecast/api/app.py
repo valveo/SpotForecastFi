@@ -22,7 +22,8 @@ from spotforecast import __version__
 from spotforecast.api import accuracy, queries
 from spotforecast.db.session import make_engine
 from spotforecast.features.outages import unavailable_capacity
-from spotforecast.pricing import store
+from spotforecast.pricing import rates, store
+from spotforecast.pricing import settings as site_settings
 from spotforecast.pricing.tariff import ProfileHistory, TariffError, TariffInput, mean_transfer
 
 STALE_AFTER = timedelta(hours=3)
@@ -114,8 +115,11 @@ def price_segments(items: list[dict], history: ProfileHistory | None = None) -> 
         profile = history.at(start)
         if profile is None or not profile.complete:
             continue
-        for a, b, fee in profile.transfer_segments(start, end):
-            segments.append((a, b, profile.gross(spot, fee), forecast))
+        for a, b, fee in profile.transfer_segments(start, end, history.vat):
+            rate = history.vat.at(a)
+            if rate is None:
+                continue
+            segments.append((a, b, profile.gross(spot, fee, rate, history.vat_on_negative), forecast))
     return segments
 
 
@@ -172,11 +176,17 @@ def add_totals(items: list[dict], history: ProfileHistory) -> None:
         if spot is None or profile is None or not profile.complete:
             item["total"] = None
             continue
-        transfer = mean_transfer(profile, start, end)
-        breakdown = profile.breakdown(spot, transfer)
+        rate = history.vat.at(start)
+        if rate is None:  # before the first VAT row
+            item["total"] = None
+            continue
+        transfer = mean_transfer(profile, start, end, history.vat)
+        breakdown = profile.breakdown(spot, transfer, rate, history.vat_on_negative)
         for bound in ("low", "high"):
             value = item.get(f"{bound}_snt_kwh")
-            breakdown[f"{bound}_gross"] = None if value is None else profile.gross(value, transfer)
+            breakdown[f"{bound}_gross"] = (
+                None if value is None else profile.gross(value, transfer, rate, history.vat_on_negative)
+            )
         breakdown["profile_version"] = profile.version
         item["total"] = breakdown
 
@@ -476,8 +486,9 @@ def create_app(
         with db.connect() as conn:
             actuals = queries.hourly_actuals(conn, "FI", start - timedelta(days=7), end)
             forecasts = queries.lead_forecasts(conn, start, end)
-        return {"days": days, "since": _iso(start), "until": _iso(end)} | accuracy.summarise(
-            actuals, forecasts, start, cheapest_hours
+            tz = site_settings.load(conn).timezone
+        return {"days": days, "since": _iso(start), "until": _iso(end), "timezone": tz} | accuracy.summarise(
+            actuals, forecasts, start, cheapest_hours, tz=tz
         )
 
     @app.get("/api/v1/production/forecast")
@@ -595,18 +606,76 @@ def create_app(
         with db.connect() as conn:
             return profile_json(store.load_history(conn))
 
+    def require_admin(authorization: str | None) -> None:
+        if not admin_token:
+            raise HTTPException(403, "saving settings is off: set ADMIN_TOKEN to enable it")
+        given = (authorization or "").removeprefix("Bearer ").strip()
+        if not secrets.compare_digest(given.encode(), admin_token.encode()):
+            raise HTTPException(401, "wrong or missing admin token", headers={"WWW-Authenticate": "Bearer"})
+
+    def vat_json(db: Engine) -> dict:
+        with db.connect() as conn:
+            table = rates.load(conn)
+            site = site_settings.load(conn)
+        return {
+            "component": "vat",
+            "area": "FI",
+            "unit": "%",
+            "vat_on_negative": site.vat_on_negative,
+            "description": "Each rate applies from valid_from until the next one; prices in the API are "
+            "VAT-exclusive, apply VAT with the rate in force at each period's start.",
+            "rates": [
+                {"valid_from": _iso(r.valid_from), "value": r.value, "note": r.note} for r in table.rows
+            ],
+        }
+
+    @app.get("/api/v1/rates/vat")
+    def get_vat_rates(db: Db) -> dict:
+        """Dated VAT rates (%) and whether VAT also applies to negative prices."""
+        return vat_json(db)
+
+    @app.put("/api/v1/rates/vat")
+    def put_vat_rates(
+        db: Db,
+        body: Annotated[rates.RatesInput, Body()],
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        """Replace the VAT rate list. Needs `Authorization: Bearer <ADMIN_TOKEN>`."""
+        require_admin(authorization)
+        with db.begin() as conn:
+            rates.replace(conn, body, clock())
+        return vat_json(db)
+
+    @app.get("/api/v1/settings")
+    def get_settings(db: Db) -> dict:
+        """Installation settings: time zone for days and display, VAT on negative prices."""
+        with db.connect() as conn:
+            return site_settings.load(conn).model_dump()
+
+    @app.put("/api/v1/settings")
+    def put_settings(
+        db: Db,
+        body: Annotated[site_settings.SiteSettings, Body()],
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        """Save the installation settings. Needs `Authorization: Bearer <ADMIN_TOKEN>`."""
+        require_admin(authorization)
+        with db.begin() as conn:
+            site_settings.save(conn, body, clock())
+        with db.connect() as conn:
+            return site_settings.load(conn).model_dump()
+
     @app.put("/api/v1/tariff-profile")
     def put_tariff_profile(
         db: Db,
         profile: Annotated[TariffInput, Body()],
         authorization: Annotated[str | None, Header()] = None,
     ) -> dict:
-        """Store a new version of the price profile. Needs `Authorization: Bearer <ADMIN_TOKEN>`."""
-        if not admin_token:
-            raise HTTPException(403, "profile updates are off: set ADMIN_TOKEN to enable them")
-        given = (authorization or "").removeprefix("Bearer ").strip()
-        if not secrets.compare_digest(given.encode(), admin_token.encode()):
-            raise HTTPException(401, "wrong or missing admin token", headers={"WWW-Authenticate": "Bearer"})
+        """Store a new version of the price profile. Needs `Authorization: Bearer <ADMIN_TOKEN>`.
+
+        VAT is not part of the profile: see /api/v1/rates/vat (`vat_rate` is ignored).
+        """
+        require_admin(authorization)
         try:
             with db.begin() as conn:
                 store.save(conn, profile, clock())
