@@ -177,6 +177,8 @@ def test_api_works_with_its_own_role(engine):
             "/api/v1/production/forecast?hours=24",
             "/api/v1/outages",
             "/api/v1/status",
+            "/api/v1/rates/vat",
+            "/api/v1/settings",
         ):
             assert client.get(path).status_code == 200, path
         # Saving twice: an INSERT, then an UPDATE that closes the previous version.
@@ -184,6 +186,13 @@ def test_api_works_with_its_own_role(engine):
         for margin in (0.5, 0.6):
             body = {"name": "oma", "vat_rate": 25.5, "margin_snt_kwh": margin}
             r = client.put("/api/v1/tariff-profile", json=body, headers=auth)
+            assert r.status_code == 200, r.text
+        # The VAT list is replaced as a whole (DELETE + INSERT) and settings upserted.
+        vat = client.get("/api/v1/rates/vat").json()["rates"]
+        r = client.put("/api/v1/rates/vat", json={"rates": vat}, headers=auth)
+        assert r.status_code == 200, r.text
+        for _ in range(2):
+            r = client.put("/api/v1/settings", json={"vat_on_negative": False}, headers=auth)
             assert r.status_code == 200, r.text
     finally:
         ro.dispose()

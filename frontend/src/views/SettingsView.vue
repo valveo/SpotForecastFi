@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import { api, ApiError, type TariffInput, type TariffProfile, type TransferRule } from "@/lib/api";
 import { dateTime } from "@/lib/format";
 import { t, type MessageKey } from "@/lib/i18n";
+import SiteSettingsPanel from "@/components/SiteSettingsPanel.vue";
 
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
 const ALL_MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
@@ -17,7 +18,6 @@ const form = ref({
   margin: "" as number | "",
   tax: "" as number | "",
   transfer: "" as number | "",
-  vat: "" as number | "",
   marginVat: false,
   taxVat: false,
   transferVat: false,
@@ -45,7 +45,6 @@ function show(data: TariffProfile) {
     margin: fromNum(p.margin_snt_kwh),
     tax: fromNum(p.electricity_tax_snt_kwh),
     transfer: fromNum(p.transfer_default_snt_kwh),
-    vat: fromNum(p.vat_rate),
     marginVat: !!p.includes_vat.margin,
     taxVat: !!p.includes_vat.electricity_tax,
     transferVat: !!p.includes_vat.transfer,
@@ -60,7 +59,6 @@ function collect(): TariffInput {
     margin_snt_kwh: toNum(f.margin),
     electricity_tax_snt_kwh: toNum(f.tax),
     transfer_default_snt_kwh: toNum(f.transfer),
-    vat_rate: toNum(f.vat),
     transfer_rules: rules.value.map(({ key: _key, months, ...r }) => ({
       ...r,
       name: r.name.trim(),
@@ -113,6 +111,15 @@ onMounted(() => {
 <template>
   <section class="settings">
     <h1>{{ t("settings.title") }}</h1>
+    <div class="card">
+      <div class="row">
+        <label for="token">{{ t("settings.token") }}</label>
+        <input id="token" v-model="token" type="password" autocomplete="off" />
+        <span class="muted small">{{ t("settings.tokenHint") }}</span>
+      </div>
+    </div>
+
+    <h2>{{ t("settings.profileTitle") }}</h2>
     <p class="muted">{{ t("settings.intro") }}</p>
     <form @submit.prevent="save">
       <div class="card">
@@ -134,11 +141,7 @@ onMounted(() => {
           <input id="transfer" v-model="form.transfer" type="number" step="any" min="0" />
           <label><input v-model="form.transferVat" type="checkbox" /> {{ t("settings.transferVat") }}</label>
         </div>
-        <div class="row">
-          <label for="vat">{{ t("settings.vat") }}</label>
-          <input id="vat" v-model="form.vat" type="number" step="any" min="0" max="99.9" />
-          <span class="muted small">{{ t("settings.vatHint") }}</span>
-        </div>
+        <p class="muted small">{{ t("settings.vatFromTable") }}</p>
       </div>
 
       <h2>{{ t("settings.touTitle") }}</h2>
@@ -176,16 +179,13 @@ onMounted(() => {
       </div>
 
       <div class="card">
-        <div class="row">
-          <label for="token">{{ t("settings.token") }}</label>
-          <input id="token" v-model="token" type="password" autocomplete="off" />
-          <span class="muted small">{{ t("settings.tokenHint") }}</span>
-        </div>
         <button class="primary" type="submit" :disabled="saving">{{ t("settings.save") }}</button>
         <span v-if="status" class="status" :class="status.ok ? 'good' : 'bad'" role="status">{{ status.text }}</span>
       </div>
       <p class="muted small">{{ versionText }}</p>
     </form>
+
+    <SiteSettingsPanel :token="token" />
   </section>
 </template>
 

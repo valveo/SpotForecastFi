@@ -6,14 +6,14 @@ import LoadState from "@/components/LoadState.vue";
 import SegmentedControl from "@/components/SegmentedControl.vue";
 import StateBadge from "@/components/StateBadge.vue";
 import StatTile from "@/components/StatTile.vue";
-import { api, type CheapPeriod, type CheapPeriods, type TariffProfile, type Health, type PriceMode, type Timeline, type TimelineItem } from "@/lib/api";
-import { age, dayTime, num, time } from "@/lib/format";
+import { api, type CheapPeriod, type CheapPeriods, type Health, type PriceMode, type Timeline, type TimelineItem } from "@/lib/api";
+import { age, dayTime, nextLocalMidnight, num, time } from "@/lib/format";
+import { timezone, vat, vatOnNegative } from "@/lib/site";
 import { locale, t } from "@/lib/i18n";
 import { at, meanBetween, steps, withGaps } from "@/lib/series";
 import { baseOption, timeAxis, useChartTheme, valueAxis } from "@/lib/theme";
 import { useData } from "@/lib/useData";
 
-const DEFAULT_VAT = 25.5;
 const mode = ref<PriceMode>(localStorage.getItem("priceMode") === "total" ? "total" : "spot");
 const periodHours = ref<number>(Number(localStorage.getItem("cheapHours")) || 3);
 watch(mode, (m) => localStorage.setItem("priceMode", m));
@@ -28,13 +28,12 @@ const vatChoice = computed<"net" | "gross">({
 const { data, error, loading, reload } = useData(
   async () => {
     const q = mode.value === "total" ? "&price_mode=total" : "";
-    const [timeline, cheap, health, tariff] = await Promise.all([
+    const [timeline, cheap, health] = await Promise.all([
       api<Timeline>(`api/v1/timeline?hours=72&past_hours=12${q}`),
       api<CheapPeriods>(`api/v1/cheap-periods?hours=${periodHours.value}&within=48&count=3${q}`),
       api<Health>("health").catch(() => null),
-      api<TariffProfile>("api/v1/tariff-profile").catch(() => null),
     ]);
-    return { timeline, cheap, health, vatRate: tariff?.profile?.vat_rate ?? null, loadedAt: Date.now() };
+    return { timeline, cheap, health, loadedAt: Date.now() };
   },
   [mode, periodHours],
 );
@@ -42,26 +41,25 @@ const { data, error, loading, reload } = useData(
 const items = computed(() => data.value?.timeline.timeline ?? []);
 const total = computed(() => mode.value === "total");
 
-// Spot price with VAT: the rate from the price profile, else the Finnish general
-// rate. Like Finnish price sites, VAT is added only to positive prices.
-const vatRate = computed(() => data.value?.vatRate ?? DEFAULT_VAT);
-function spot(v: number | null): number | null {
-  if (v === null || !withVat.value || v <= 0) return v;
-  return v * (1 + vatRate.value / 100);
+// Spot price with VAT: the dated VAT rate in force at each period's start
+// (GET /api/v1/rates/vat), and the site setting for negative prices.
+function spot(v: number | null, start: string): number | null {
+  if (!withVat.value) return v;
+  return vat.value.apply(v, Date.parse(start));
 }
 
 function mid(p: TimelineItem): number | null {
-  if (!total.value) return spot(p.price_snt_kwh);
+  if (!total.value) return spot(p.price_snt_kwh, p.start);
   return p.total ? p.total.total_gross : null;
 }
 function low(p: TimelineItem): number | null {
-  return total.value ? (p.total?.low_gross ?? null) : spot(p.low_snt_kwh);
+  return total.value ? (p.total?.low_gross ?? null) : spot(p.low_snt_kwh, p.start);
 }
 function high(p: TimelineItem): number | null {
-  return total.value ? (p.total?.high_gross ?? null) : spot(p.high_snt_kwh);
+  return total.value ? (p.total?.high_gross ?? null) : spot(p.high_snt_kwh, p.start);
 }
 function periodMean(p: CheapPeriod): number | null {
-  return total.value ? p.mean_price_snt_kwh : spot(p.mean_price_snt_kwh);
+  return total.value ? p.mean_price_snt_kwh : spot(p.mean_price_snt_kwh, p.start);
 }
 
 // A ticking clock: the data reloads only every few minutes, but the current
@@ -89,14 +87,14 @@ const nextHour = computed(() => {
     state: inside.find((p) => p.state !== "confirmed")?.state ?? inside[0]?.state,
   };
 });
-const restOfToday = computed(() => {
-  const end = new Date(now.value);
-  // Midnight in Finland: the next 21:00 or 22:00 UTC, whichever is local 00:00.
-  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Helsinki", hour: "numeric", hourCycle: "h23" });
-  end.setUTCMinutes(0, 0, 0);
-  end.setUTCHours(end.getUTCHours() + 1);
-  while (parts.format(end) !== "0" && parts.format(end) !== "00") end.setUTCHours(end.getUTCHours() + 1);
-  return meanBetween(items.value, mid, now.value, end.getTime());
+const restOfToday = computed(() => meanBetween(items.value, mid, now.value, nextLocalMidnight(now.value)));
+const vatNow = computed(() => vat.value.rateAt(now.value));
+const hint = computed(() => {
+  const tz = timezone.value;
+  if (total.value) return t("mode.totalHint", { tz });
+  if (!withVat.value) return t("mode.spotHint", { tz });
+  const neg = vatOnNegative.value ? "" : ` ${t("mode.noVatOnNegative")}`;
+  return t("mode.spotVatHint", { vat: num(vatNow.value, 1), tz }) + neg;
 });
 
 const profile = computed(() => data.value?.timeline.tariff_profile ?? null);
@@ -229,7 +227,7 @@ const forecastSub = computed(() => {
     <div class="toolbar">
       <div>
         <h1>{{ total ? t("mode.total") : t("mode.spot") }}</h1>
-        <p class="muted small">{{ total ? t("mode.totalHint") : withVat ? t("mode.spotVatHint", { vat: num(vatRate, 1) }) : t("mode.spotHint") }}</p>
+        <p class="muted small">{{ hint }}</p>
       </div>
       <div class="controls">
       <SegmentedControl

@@ -26,6 +26,9 @@ def _profile(row) -> Profile:
 
 
 def load_history(conn: Connection, key: str = KEY) -> ProfileHistory:
+    """The profile versions with the dated VAT rates and the VAT-on-negative setting."""
+    from spotforecast.pricing import rates, settings
+
     rows = conn.execute(
         text(
             "SELECT id, version, name, margin_snt_kwh, electricity_tax_snt_kwh, transfer_default_snt_kwh, "
@@ -34,7 +37,8 @@ def load_history(conn: Connection, key: str = KEY) -> ProfileHistory:
         ),
         {"key": key},
     )
-    return ProfileHistory([_profile(r) for r in rows])
+    versions = [_profile(r) for r in rows]
+    return ProfileHistory(versions, rates.load(conn), settings.load(conn).vat_on_negative)
 
 
 def save(conn: Connection, data: TariffInput, now: datetime, key: str = KEY) -> Profile:

@@ -237,7 +237,8 @@ The web UI (Finnish or English, following the browser; switch at the top right) 
 - **Production**: Fingrid wind, solar and consumption forecasts and realised values, the
   net load, and power plant outages (ENTSO-E) with the nuclear capacity they take out.
 - **Status**: data source freshness and failures, installed models, recent forecast runs.
-- **Price profile**: your own price components, see below.
+- **Settings**: your price profile, the VAT rate table and the installation settings
+  (time zone, VAT on negative prices), see below.
 
 The pages use hash routes (`/#/accuracy`), so the UI also works behind a reverse proxy
 under a sub-path.
@@ -256,6 +257,10 @@ under a sub-path.
 | `GET /api/v1/status` | Data source freshness and failures (no error texts), price coverage, models, recent forecast runs |
 | `GET /api/v1/tariff-profile` | Your price profile (current version) |
 | `PUT /api/v1/tariff-profile` | Save a new version; needs `Authorization: Bearer <ADMIN_TOKEN>` |
+| `GET /api/v1/rates/vat` | VAT rate table: rows of `valid_from` (UTC) and rate %, plus `vat_on_negative` |
+| `PUT /api/v1/rates/vat` | Replace the VAT rate table; needs the admin token |
+| `GET /api/v1/settings` | Installation settings: `timezone` (default `Europe/Helsinki`), `vat_on_negative` (default `true`) |
+| `PUT /api/v1/settings` | Save installation settings; needs the admin token |
 
 Add `price_mode=total` to `/prices`, `/forecast`, `/timeline`, `/cheap-periods` or
 `/ha/sensor` to get the total price from your price profile, with a breakdown per period
@@ -263,6 +268,13 @@ Add `price_mode=total` to `/prices`, `/forecast`, `/timeline`, `/cheap-periods` 
 `low_gross`/`high_gross` for the forecast range) and the profile version used. The cheapest
 periods are then compared on the total with VAT, priced piece by piece where a period
 crosses a transfer tariff boundary.
+
+All prices in the API are stored and returned without VAT; VAT is added only in
+`price_mode=total` and in the web UI's VAT toggle. All times are UTC intervals (ISO 8601
+with offset); the API has no notion of a "day". Grouping into days and displaying times
+use the installation's time zone (`timezone` setting), so a day can have 23 or 25 hours.
+Market rules (the 12:00 CET day-ahead auction, transfer tariff windows) stay in Finnish
+time.
 
 Spot prices are c/kWh without VAT, transfer fees or margins. Forecast hours are a guide for
 planning, not a promise: check `state` before acting on one.
@@ -273,9 +285,9 @@ closed from the internet: the API has no authentication.
 
 ### Price profile (total price)
 
-Open **Price profile** in the web UI (`http://127.0.0.1:8000/#/settings`) and enter, in c/kWh, your contract's retail margin,
+Open **Settings** in the web UI (`http://127.0.0.1:8000/#/settings`) and enter, in c/kWh, your contract's retail margin,
 the transfer fee (one price or local-time windows such as night 22:00-07:00 or a winter
-weekday rate), the electricity tax and the VAT rate, and for each fee whether the value
+weekday rate) and the electricity tax, and for each fee whether the value
 you entered includes VAT. Nothing is looked up for you, and an empty field is not taken
 as zero: the total price stays unavailable until every field is filled (enter 0 where a
 fee really is zero). Only the variable unit price is covered; monthly and capacity fees
@@ -285,6 +297,14 @@ Saving needs `ADMIN_TOKEN` from `.env` (empty keeps saving off). Each save is a 
 version: the first one applies to all history, later ones from the moment they are
 saved, so older periods keep the profile that was valid then. Spot prices and forecasts
 are never changed by the profile.
+
+VAT is not part of the profile (its old `vat_rate` field is ignored). It comes from a dated
+table: each row applies from its `valid_from` until the next row, and every period gets the
+rate in force at its start, history included. The table starts with the Finnish rates for
+electricity: 24 % until 30.11.2022, 10 % 1.12.2022-30.4.2023, 24 % 1.5.2023-31.8.2024 and
+25.5 % from 1.9.2024. Add a row in **Settings** when the rate changes. By default VAT is
+also applied to negative prices (-2.00 c becomes -2.51 c), as a credit is taxed like a
+charge; turn `vat_on_negative` off if your contract leaves negative hours without VAT.
 
 ### Home Assistant
 

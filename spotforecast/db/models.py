@@ -281,3 +281,37 @@ class GenerationOutagePeriod(Base):
     valid_from: Mapped[datetime] = mapped_column(TS, primary_key=True)
     valid_to: Mapped[datetime] = mapped_column(TS)
     available_mw: Mapped[float] = mapped_column(Double)
+
+
+class DatedRate(Base):
+    """A rate that applies from valid_from until the next row of the same component and area.
+
+    Only VAT for now (component 'vat', unit '%'); the same shape fits later
+    dated transfer fees or margins.
+    """
+
+    __tablename__ = "dated_rates"
+    __table_args__ = (
+        CheckConstraint("component IN ('vat')", name="component"),
+        CheckConstraint("component <> 'vat' OR (value >= 0 AND value < 100)", name="vat_range"),
+        UniqueConstraint("component", "area", "valid_from", name="uq_dated_rates_key"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    component: Mapped[str] = mapped_column(Text)
+    area: Mapped[str] = mapped_column(Text, server_default=text("'FI'"))
+    valid_from: Mapped[datetime] = mapped_column(TS)
+    value: Mapped[float] = mapped_column(Double)
+    unit: Mapped[str] = mapped_column(Text)
+    note: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(TS, server_default=func.now())
+
+
+class SiteSetting(Base):
+    """Installation-wide settings the user can change in the web UI (key -> JSON value)."""
+
+    __tablename__ = "site_settings"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    value: Mapped[Any] = mapped_column(JSONB)
+    updated_at: Mapped[datetime] = mapped_column(TS, server_default=func.now())
