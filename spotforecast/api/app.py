@@ -594,7 +594,12 @@ def create_app(
                 {k: _iso(v) if isinstance(v, datetime) else v for k, v in r.items()} for r in coverage
             ],
             "models": [
-                {k: _iso(v) if isinstance(v, datetime) else v for k, v in r.items()} for r in installed
+                {k: _iso(v) if isinstance(v, datetime) else v for k, v in r.items()}
+                | {
+                    "accepted_offsets": (r.get("metrics") or {}).get("accepted_offsets"),
+                    "validation_coverage": (r.get("metrics") or {}).get("validation_coverage"),
+                }
+                for r in installed
             ],
             "forecast_runs": [
                 {k: _iso(v) if isinstance(v, datetime) else v for k, v in r.items()} for r in runs

@@ -164,7 +164,12 @@ def _ensure_version(conn, version: str, model: WeatherModel | None) -> None:
             "feature_schema": model.manifest["feature_schema"],
             "artifact_path": model.manifest.get("_dir", ""),
             "sha256": model.manifest["sha256"],
-            "metrics": model.manifest.get("metrics", {}),
+            # Plus what /status shows: accepted lead days and the band's calibration.
+            "metrics": model.manifest.get("metrics", {})
+            | {
+                "accepted_offsets": sorted(model_offsets(model) - {0}),
+                "validation_coverage": model.manifest.get("validation_coverage"),
+            },
         }
     else:
         values = {

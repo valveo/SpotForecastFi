@@ -120,6 +120,10 @@ def test_model_forecast_and_api(seeded, tmp_path):
     health = client.get("/health").json()
     assert health["status"] == "ok"
     assert health["active_model"].startswith("weather-")
+    model_row = next(m for m in client.get("/api/v1/status").json()["models"] if m["active"])
+    # Trained without a backtest: no per-day acceptance, so the legacy D+1..D+3.
+    assert model_row["accepted_offsets"] == [1, 2, 3]
+    assert set(model_row["validation_coverage"]) >= {"1", "2", "3"}
 
     tl = client.get("/api/v1/timeline", params={"hours": 48}).json()["timeline"]
     states = [i["state"] for i in tl]
