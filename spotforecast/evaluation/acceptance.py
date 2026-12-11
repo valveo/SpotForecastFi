@@ -131,3 +131,56 @@ def evaluate(metrics: dict | None, offset: int = OFFSET, min_days: int = MIN_DAY
             reasons.append(f"{metric}: not better than {best}")
     accepted = not reasons
     return Acceptance(accepted, offset, days, checks, reasons)
+
+
+# Columns of the release notes' metrics table: manifest key -> heading.
+NOTE_COLUMNS = {
+    "common_days": "days",
+    "cheapest_hit_3": "cheapest 3 h hit",
+    "cheapest_hit_6": "cheapest 6 h hit",
+    "spearman": "Spearman",
+    "regret3_eur_mwh": "regret 3 h €/MWh",
+    "mae_eur_mwh": "MAE €/MWh",
+    "bias_eur_mwh": "bias €/MWh",
+    "coverage": "coverage",
+}
+
+
+def release_notes(manifest: dict, asset: str) -> str:
+    """Markdown for a GitHub release body: what the model is and how it scored (PLAN.md 9)."""
+    metrics = manifest.get("metrics") or {}
+    acceptance = evaluate(metrics)
+    lines = [
+        f"## Model `{asset}`",
+        "",
+        f"- Model type: {manifest.get('model_type', '?')}, "
+        f"feature schema `{manifest.get('feature_schema', '?')}`",
+        f"- Training cutoff: {manifest.get('training_cutoff', '?')}",
+        f"- Locked test: {metrics.get('test_from', '?')} .. {metrics.get('test_until', '?')}",
+        f"- Price sources (rows): {manifest.get('price_sources') or 'not recorded'}",
+        f"- SHA-256 of model.txt: `{manifest.get('sha256', '?')}`",
+        "",
+        "### Acceptance (D+2 against the best baseline per metric)",
+        "",
+        "```",
+        acceptance.report(),
+        "```",
+        "",
+        "### Locked-test metrics",
+        "",
+        "Every model scored on the same days (`days`); coverage is the model's own share of"
+        " scorable days. Hit rates: share of days where the N cheapest forecast hours are among"
+        " the 2N actually cheapest.",
+    ]
+    by_model = metrics.get("by_model") or {}
+    for offset in sorted({o for rows in by_model.values() for o in rows}, key=int):
+        lines += ["", f"**D+{offset}**", "", "| model | " + " | ".join(NOTE_COLUMNS.values()) + " |"]
+        lines.append("|---" * (len(NOTE_COLUMNS) + 1) + "|")
+        for name, rows in by_model.items():
+            row = rows.get(offset) or {}
+            cells = []
+            for key in NOTE_COLUMNS:
+                v = _value(row, key)
+                cells.append("–" if v is None else (f"{v:.0f}" if key == "common_days" else f"{v:.3f}"))
+            lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"

@@ -203,7 +203,10 @@ docker compose run --rm --no-deps -v "$PWD":/work:ro model-updater verify-model 
 Maintainers publish a model with `python -m spotforecast package-model <model dir>` and
 attach the archive to a new release; the workflow signs it. Prefer a model trained on
 ENTSO-E prices for a public release: `manifest.json` lists the price sources it was
-trained on, and `package-model` warns about any other source. `package-model` refuses a
+trained on, and `package-model` warns about any other source. It also writes
+`<archive>.md`, release notes with the acceptance result and the locked-test metrics of the
+model and the baselines per lead day: paste it into the release description so the metrics
+are published with the model. `package-model` refuses a
 model that failed the acceptance check (`--force` overrides, for testing), and the release
 workflow signs only models that pass it (`verify-model --require-accepted`).
 

@@ -2,7 +2,7 @@ import argparse
 import json
 
 from spotforecast.__main__ import cmd_package_model
-from spotforecast.evaluation.acceptance import evaluate
+from spotforecast.evaluation.acceptance import evaluate, release_notes
 from spotforecast.models.weather_model import MANIFEST_FILE
 from tests.test_release import model_dir  # noqa: F401  (fixture)
 
@@ -50,6 +50,8 @@ def test_package_model_refuses_an_unaccepted_model_unless_forced(model_dir, tmp_
     args.force = True
     assert cmd_package_model(args) == 0
     assert len(list(tmp_path.glob("*.tar.gz"))) == 1
+    notes = list(tmp_path.glob("*.md"))
+    assert len(notes) == 1 and "NOT ACCEPTED" in notes[0].read_text()
 
 
 def test_verify_model_require_accepted(model_dir, tmp_path):  # noqa: F811
@@ -63,3 +65,14 @@ def test_verify_model_require_accepted(model_dir, tmp_path):  # noqa: F811
     assert cmd_verify_model(args) == 0
     args.require_accepted = True
     assert cmd_verify_model(args) == 1
+
+
+def test_release_notes_table():
+    m = metrics(row(0.8, 20.0, 4.0), **{"last-week": row(0.7, 30.0, 6.0)})
+    m["by_model"]["weather"]["1"] = row(0.9, 15.0, float("nan"))
+    m |= {"test_from": "2026-09-01", "test_until": "2026-11-30"}
+    notes = release_notes({"metrics": m, "model_type": "lightgbm", "sha256": "ab"}, "x.tar.gz")
+    assert "ACCEPTED" in notes and "2026-09-01 .. 2026-11-30" in notes
+    assert notes.index("**D+1**") < notes.index("**D+2**")
+    assert "| weather | 60 | 0.800 |" in notes
+    assert "| last-week | – |" in notes  # no D+1 row for the baseline
