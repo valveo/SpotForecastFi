@@ -39,6 +39,7 @@ from spotforecast.collectors.openmeteo import (
     Location,
     OpenMeteoClient,
     OpenMeteoError,
+    QuotaExceededError,
     RunNotAvailableError,
     latest_available_run,
     parse_locations,
@@ -179,6 +180,9 @@ class Collector:
         entsoe: EntsoeClient | None,
         weather: OpenMeteoClient | None = None,
         elering: EleringClient | None = None,
+        *,
+        sleep: Callable[[float], None] | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.settings = settings
         self.engine = engine
@@ -187,6 +191,9 @@ class Collector:
         self.weather = weather if settings.weather_enabled else None
         self.elering = elering if settings.elering_enabled else None
         self._last_outage_fetch: datetime | None = None
+        self._sleep = sleep or __import__("time").sleep
+        self._clock = clock
+        self.weather_requests = 0
 
     def import_archive(self) -> int:
         if not self.settings.archive_dir.exists():
@@ -338,6 +345,7 @@ class Collector:
         # Request only what is missing, e.g. a location added after the run was first fetched.
         locations = tuple(loc for loc in s.weather_locations if any(loc.name == m[0] for m in missing))
         variables = tuple(v for v in s.weather_variables if any(v == m[1] for m in missing))
+        self.weather_requests += 1
         response = self.weather.run(run, locations, variables, s.weather_model)
         response = replace(
             response, values=[v for v in response.values if (v.location, v.variable) in missing]
@@ -451,11 +459,77 @@ class Collector:
             wake = next_run(clock(), self.settings.interval_minutes, 300)
             stop.wait(max((wake - clock()).total_seconds(), 1.0))
 
-    def backfill(self, since: date, until: date, what: set[str], now: datetime | None = None) -> list[str]:
+    def _wait_until(self, moment: datetime, why: str) -> None:
+        seconds = (moment - self._clock()).total_seconds()
+        if seconds > 0:
+            log.warning("%s; waiting until %s", why, moment.isoformat(timespec="minutes"))
+            self._sleep(seconds)
+
+    def _backfill_weather(
+        self, runs: list[datetime], runs_per_day: int | None, wait_for_quota: bool
+    ) -> list[str]:
+        failures: list[str] = []
+        day, used = self._clock().date(), 0
+        index = 0
+        while index < len(runs):
+            run_at = runs[index]
+            today = self._clock().date()
+            if today != day:
+                day, used = today, 0
+            if runs_per_day is not None and used >= runs_per_day:
+                if not wait_for_quota:
+                    failures.append(
+                        f"weather: stopped at run {run_at.isoformat()} after {used} request(s) today "
+                        "(--weather-runs-per-day); rerun to continue"
+                    )
+                    return failures
+                tomorrow = datetime.combine(day + timedelta(days=1), time(0, 5), tzinfo=UTC)
+                self._wait_until(tomorrow, f"{used} weather requests today")
+                continue
+            before = self.weather_requests
+            try:
+                count = self.fetch_weather_run(run_at, live=False)
+            except RunNotAvailableError as exc:
+                log.warning("skip: %s", exc)  # not archived by the provider: not our failure
+            except QuotaExceededError as exc:
+                if not wait_for_quota:
+                    failures.append(f"weather: {exc}; stopped at run {run_at.isoformat()}, rerun to continue")
+                    return failures
+                now = self._clock()
+                if exc.scope == "daily":
+                    resume = datetime.combine(now.date() + timedelta(days=1), time(0, 5), tzinfo=UTC)
+                else:
+                    resume = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1, minutes=1)
+                self._wait_until(resume, str(exc))
+                continue  # the same run again
+            except OpenMeteoError as exc:
+                log.error("weather run %s failed: %s", run_at, exc)
+                failures.append(f"weather run {run_at.isoformat()}: {exc}")
+            else:
+                if count:
+                    log.info("weather run %s: %d value(s)", run_at.isoformat(), count)
+            used += self.weather_requests - before
+            index += 1
+        return failures
+
+    def backfill(
+        self,
+        since: date,
+        until: date,
+        what: set[str],
+        now: datetime | None = None,
+        *,
+        weather_runs_per_day: int | None = None,
+        wait_for_quota: bool = False,
+    ) -> list[str]:
         """Fetch history in chunks. Safe to rerun: every write is idempotent.
 
         Returns the failures (empty if everything was fetched); a failed chunk
-        does not stop the others.
+        does not stop the others. Weather runs already stored cost no request.
+        `weather_runs_per_day` caps weather requests per UTC day, leaving room in the
+        Open-Meteo quota for live collection; at the cap, or when the API reports its
+        hourly or daily limit, the backfill waits for the next period if
+        `wait_for_quota`, otherwise stops and reports where to continue.
         """
         start, end = local_day_start(since), local_day_start(until)
         failures: list[str] = []
@@ -486,18 +560,7 @@ class Collector:
             runs = run_times(
                 start, min(end, last_run + timedelta(seconds=1)), self.settings.weather_backfill_run_hours
             )
-            for run_at in runs:
-                try:
-                    count = self.fetch_weather_run(run_at, live=False)
-                except RunNotAvailableError as exc:
-                    log.warning("skip: %s", exc)  # not archived by the provider: not our failure
-                    continue
-                except OpenMeteoError as exc:
-                    log.error("weather run %s failed: %s", run_at, exc)
-                    failures.append(f"weather run {run_at.isoformat()}: {exc}")
-                    continue
-                if count:
-                    log.info("weather run %s: %d value(s)", run_at.isoformat(), count)
+            failures += self._backfill_weather(runs, weather_runs_per_day, wait_for_quota)
         if "outages" in what:
             if self.entsoe is None:
                 failures.append("outages: ENTSOE_API_TOKEN not set")

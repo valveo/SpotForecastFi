@@ -10,6 +10,7 @@ from spotforecast.collectors.openmeteo import (
     Location,
     OpenMeteoClient,
     OpenMeteoError,
+    QuotaExceededError,
     RunNotAvailableError,
     latest_available_run,
     parse_locations,
@@ -242,3 +243,113 @@ def test_backfill_reports_failed_runs(db, tmp_path):
     )
     # 06 failed (reported); 12 was never archived by the provider (skipped, not a failure).
     assert len(failures) == 1 and "06:00" in failures[0]
+
+
+class FakeClock:
+    def __init__(self, start):
+        self.now = start
+        self.slept = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += timedelta(seconds=seconds)
+
+
+def _quota_collector(db, tmp_path, transport, clock):
+    c = _collector(db, tmp_path, transport)
+    c._sleep, c._clock = clock.sleep, clock
+    return c
+
+
+def test_minutely_limit_is_retried_daily_limit_is_not():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(429, json={"error": True, "reason": "Minutely API request limit exceeded."})
+        return httpx.Response(429, json={"error": True, "reason": "Daily API request limit exceeded."})
+
+    waits = []
+    client = OpenMeteoClient(transport=httpx.MockTransport(handler), sleep=waits.append)
+    with pytest.raises(QuotaExceededError) as err:
+        client.run(datetime(2026, 12, 10, tzinfo=UTC), LOCS, VARS)
+    assert err.value.scope == "daily"
+    assert len(calls) == 2 and waits == [60.0]
+
+
+@needs_db
+def test_backfill_stops_cleanly_at_daily_quota(db, tmp_path):
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.params["run"])
+        if len(seen) > 2:
+            return httpx.Response(429, json={"error": True, "reason": "Daily API request limit exceeded."})
+        return handler_for()(request)
+
+    clock = FakeClock(datetime(2026, 12, 12, 8, tzinfo=UTC))
+    collector = _quota_collector(db, tmp_path, httpx.MockTransport(handler), clock)
+    failures = collector.backfill(
+        datetime(2026, 12, 10).date(), datetime(2026, 12, 11).date(), {"weather"}, now=clock.now
+    )
+    assert len(failures) == 1 and "daily request limit" in failures[0] and "rerun" in failures[0]
+    assert len(seen) == 3  # stopped at the first refused run, did not hammer the rest
+    assert clock.slept == []
+
+
+@needs_db
+def test_backfill_waits_for_quota_and_resumes(db, tmp_path):
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.params["run"])
+        if len(seen) == 2:
+            return httpx.Response(429, json={"error": True, "reason": "Daily API request limit exceeded."})
+        return handler_for()(request)
+
+    clock = FakeClock(datetime(2026, 12, 12, 8, tzinfo=UTC))
+    collector = _quota_collector(db, tmp_path, httpx.MockTransport(handler), clock)
+    failures = collector.backfill(
+        datetime(2026, 12, 10).date(),
+        datetime(2026, 12, 11).date(),
+        {"weather"},
+        now=clock.now,
+        wait_for_quota=True,
+    )
+    assert failures == []
+    assert seen[1] == seen[2]  # the refused run was fetched again after the wait
+    assert clock.now >= datetime(2026, 12, 13, 0, 5, tzinfo=UTC)
+
+
+@needs_db
+def test_backfill_daily_cap(db, tmp_path):
+    seen = []
+
+    def handler(request):
+        seen.append(1)
+        return handler_for()(request)
+
+    clock = FakeClock(datetime(2026, 12, 12, 8, tzinfo=UTC))
+    collector = _quota_collector(db, tmp_path, httpx.MockTransport(handler), clock)
+    failures = collector.backfill(
+        datetime(2026, 12, 10).date(),
+        datetime(2026, 12, 11).date(),
+        {"weather"},
+        now=clock.now,
+        weather_runs_per_day=2,
+    )
+    assert len(seen) == 2 and "runs-per-day" in failures[0]
+    # Waiting instead: everything is fetched over two "days", stored runs are not requested again.
+    failures = collector.backfill(
+        datetime(2026, 12, 10).date(),
+        datetime(2026, 12, 11).date(),
+        {"weather"},
+        now=clock.now,
+        weather_runs_per_day=1,
+        wait_for_quota=True,
+    )
+    assert failures == [] and len(seen) == 4 and len(clock.slept) == 1

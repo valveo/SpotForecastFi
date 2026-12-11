@@ -111,7 +111,13 @@ def cmd_backfill(args: argparse.Namespace) -> int:
         return 2
     what = {args.only} if args.only else {"prices", "observations", "weather", "outages"}
     until = args.until or (datetime.now(UTC).date() + timedelta(days=2))
-    failures = collector.backfill(args.since, until, what)
+    failures = collector.backfill(
+        args.since,
+        until,
+        what,
+        weather_runs_per_day=args.weather_runs_per_day or None,
+        wait_for_quota=args.wait_for_quota,
+    )
     if failures:
         logging.error("backfill incomplete, %d failure(s); rerun to fetch the rest:", len(failures))
         for failure in failures:
@@ -402,6 +408,18 @@ def main(argv: list[str] | None = None) -> int:
     p_backfill.add_argument("--since", type=date.fromisoformat, required=True, help="first day, YYYY-MM-DD")
     p_backfill.add_argument("--until", type=date.fromisoformat, help="day after the last, default D+2")
     p_backfill.add_argument("--only", choices=["prices", "observations", "weather", "outages"])
+    p_backfill.add_argument(
+        "--weather-runs-per-day",
+        type=int,
+        default=600,
+        help="weather requests per UTC day (each is about 11 Open-Meteo calls of the free 10 000); "
+        "0 = no cap. Leaves room for live collection",
+    )
+    p_backfill.add_argument(
+        "--wait-for-quota",
+        action="store_true",
+        help="at the cap or the API's limit, wait for the next hour/day instead of stopping",
+    )
     p_backfill.set_defaults(func=cmd_backfill)
     p_backtest = sub.add_parser("backtest", help="score baseline models on stored prices (phase 3)")
     p_backtest.add_argument("--since", type=date.fromisoformat, required=True, help="first decision day")
