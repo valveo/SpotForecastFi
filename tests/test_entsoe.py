@@ -81,6 +81,8 @@ def test_client_sends_query_and_hides_token(caplog):
     client = EntsoeClient("tok-secret", transport=httpx.MockTransport(handler), sleep=lambda s: None)
     start = datetime(2026, 12, 9, 22, tzinfo=UTC)
     resp = client.day_ahead_prices("FI", start, start + timedelta(days=1))
+    assert seen[0].url.host == "web-api.tp.entsoe.eu"
+    assert seen[0].url.path == "/api"  # /api/ is a 404
     q = seen[0].url.params
     assert q["documentType"] == "A44"
     assert q["in_Domain"] == q["out_Domain"] == "10YFI-1--------U"
