@@ -1,32 +1,40 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ChartLegend from "@/components/ChartLegend.vue";
 import EChart from "@/components/EChart.vue";
 import LoadState from "@/components/LoadState.vue";
 import SegmentedControl from "@/components/SegmentedControl.vue";
 import StateBadge from "@/components/StateBadge.vue";
 import StatTile from "@/components/StatTile.vue";
-import { api, type CheapPeriods, type Health, type PriceMode, type Timeline, type TimelineItem } from "@/lib/api";
+import { api, type CheapPeriod, type CheapPeriods, type TariffProfile, type Health, type PriceMode, type Timeline, type TimelineItem } from "@/lib/api";
 import { age, dayTime, num, time } from "@/lib/format";
 import { locale, t } from "@/lib/i18n";
 import { at, meanBetween, steps, withGaps } from "@/lib/series";
 import { baseOption, timeAxis, useChartTheme, valueAxis } from "@/lib/theme";
 import { useData } from "@/lib/useData";
 
+const DEFAULT_VAT = 25.5;
 const mode = ref<PriceMode>(localStorage.getItem("priceMode") === "total" ? "total" : "spot");
 const periodHours = ref<number>(Number(localStorage.getItem("cheapHours")) || 3);
 watch(mode, (m) => localStorage.setItem("priceMode", m));
+const withVat = ref(localStorage.getItem("spotVat") === "1");
 watch(periodHours, (h) => localStorage.setItem("cheapHours", String(h)));
+watch(withVat, (v) => localStorage.setItem("spotVat", v ? "1" : "0"));
+const vatChoice = computed<"net" | "gross">({
+  get: () => (withVat.value ? "gross" : "net"),
+  set: (v) => (withVat.value = v === "gross"),
+});
 
 const { data, error, loading, reload } = useData(
   async () => {
     const q = mode.value === "total" ? "&price_mode=total" : "";
-    const [timeline, cheap, health] = await Promise.all([
+    const [timeline, cheap, health, tariff] = await Promise.all([
       api<Timeline>(`api/v1/timeline?hours=72&past_hours=12${q}`),
       api<CheapPeriods>(`api/v1/cheap-periods?hours=${periodHours.value}&within=48&count=3${q}`),
       api<Health>("health").catch(() => null),
+      api<TariffProfile>("api/v1/tariff-profile").catch(() => null),
     ]);
-    return { timeline, cheap, health, loadedAt: Date.now() };
+    return { timeline, cheap, health, vatRate: tariff?.profile?.vat_rate ?? null, loadedAt: Date.now() };
   },
   [mode, periodHours],
 );
@@ -34,22 +42,52 @@ const { data, error, loading, reload } = useData(
 const items = computed(() => data.value?.timeline.timeline ?? []);
 const total = computed(() => mode.value === "total");
 
+// Spot price with VAT: the rate from the price profile, else the Finnish general
+// rate. Like Finnish price sites, VAT is added only to positive prices.
+const vatRate = computed(() => data.value?.vatRate ?? DEFAULT_VAT);
+function spot(v: number | null): number | null {
+  if (v === null || !withVat.value || v <= 0) return v;
+  return v * (1 + vatRate.value / 100);
+}
+
 function mid(p: TimelineItem): number | null {
-  if (!total.value) return p.price_snt_kwh;
+  if (!total.value) return spot(p.price_snt_kwh);
   return p.total ? p.total.total_gross : null;
 }
 function low(p: TimelineItem): number | null {
-  return total.value ? (p.total?.low_gross ?? null) : p.low_snt_kwh;
+  return total.value ? (p.total?.low_gross ?? null) : spot(p.low_snt_kwh);
 }
 function high(p: TimelineItem): number | null {
-  return total.value ? (p.total?.high_gross ?? null) : p.high_snt_kwh;
+  return total.value ? (p.total?.high_gross ?? null) : spot(p.high_snt_kwh);
+}
+function periodMean(p: CheapPeriod): number | null {
+  return total.value ? p.mean_price_snt_kwh : spot(p.mean_price_snt_kwh);
 }
 
-const now = computed(() => data.value?.loadedAt ?? Date.now());
+// A ticking clock: the data reloads only every few minutes, but the current
+// 15-minute slot must change on time.
+const clock = ref(Date.now());
+let clockTimer: number | undefined;
+onMounted(() => {
+  clockTimer = window.setInterval(() => (clock.value = Date.now()), 15000);
+});
+onBeforeUnmount(() => window.clearInterval(clockTimer));
+const now = computed(() => Math.max(clock.value, data.value?.loadedAt ?? 0));
 const current = computed(() => at(items.value, now.value));
-const next = computed(() => {
-  const c = current.value;
-  return c ? at(items.value, Date.parse(c.end)) : undefined;
+// The next whole clock hour, as a time-weighted mean of its (15-minute) prices.
+const nextHour = computed(() => {
+  const start = new Date(now.value);
+  start.setUTCMinutes(0, 0, 0);
+  start.setUTCHours(start.getUTCHours() + 1);
+  const from = start.getTime();
+  const to = from + 3600e3;
+  const inside = items.value.filter((p) => Date.parse(p.start) < to && Date.parse(p.end) > from);
+  return {
+    from,
+    to,
+    value: meanBetween(items.value, mid, from, to),
+    state: inside.find((p) => p.state !== "confirmed")?.state ?? inside[0]?.state,
+  };
 });
 const restOfToday = computed(() => {
   const end = new Date(now.value);
@@ -150,7 +188,8 @@ const option = computed(() => {
         markLine: {
           symbol: "none",
           silent: true,
-          data: [{ xAxis: now.value }],
+          // The load time, not the ticking clock: redrawing every 15 s would close open tooltips.
+          data: [{ xAxis: data.value?.loadedAt ?? Date.now() }],
           lineStyle: { color: th.inkMuted, type: "solid", width: 1 },
           label: { formatter: t("prices.now"), color: th.inkMuted },
         },
@@ -190,8 +229,18 @@ const forecastSub = computed(() => {
     <div class="toolbar">
       <div>
         <h1>{{ total ? t("mode.total") : t("mode.spot") }}</h1>
-        <p class="muted small">{{ total ? t("mode.totalHint") : t("mode.spotHint") }}</p>
+        <p class="muted small">{{ total ? t("mode.totalHint") : withVat ? t("mode.spotVatHint", { vat: num(vatRate, 1) }) : t("mode.spotHint") }}</p>
       </div>
+      <div class="controls">
+      <SegmentedControl
+        v-if="!total"
+        v-model="vatChoice"
+        :label="t('vat.label')"
+        :options="[
+          { value: 'net', label: t('vat.without') },
+          { value: 'gross', label: t('vat.with') },
+        ]"
+      />
       <SegmentedControl
         v-model="mode"
         :label="t('mode.spot') + ' / ' + t('mode.total')"
@@ -200,6 +249,7 @@ const forecastSub = computed(() => {
           { value: 'total', label: t('mode.total') },
         ]"
       />
+      </div>
     </div>
 
     <LoadState :loading="loading" :error="error" @retry="reload" />
@@ -210,16 +260,20 @@ const forecastSub = computed(() => {
     <template v-if="data">
       <div class="tiles">
         <StatTile :label="t('prices.now')" :value="num(current ? mid(current) : null)" :unit="unit">
-          <div v-if="current" class="small"><StateBadge :state="current.state" /></div>
+          <div v-if="current" class="small">
+            <StateBadge :state="current.state" /> <span class="muted">{{ time(current.start) }}–{{ time(current.end) }}</span>
+          </div>
         </StatTile>
-        <StatTile :label="t('prices.nextHour')" :value="num(next ? mid(next) : null)" :unit="unit">
-          <div v-if="next" class="small"><StateBadge :state="next.state" /></div>
+        <StatTile :label="t('prices.nextHour')" :value="num(nextHour.value)" :unit="unit">
+          <div v-if="nextHour.state" class="small">
+            <StateBadge :state="nextHour.state" /> <span class="muted">{{ time(nextHour.from) }}–{{ time(nextHour.to) }}</span>
+          </div>
         </StatTile>
         <StatTile :label="t('prices.today')" :value="num(restOfToday)" :unit="unit" />
         <StatTile
           :label="t('prices.cheapest', { h: periodHours })"
           :value="periods[0] ? `${dayTime(periods[0].start)}` : '–'"
-          :sub="periods[0] ? `${num(periods[0].mean_price_snt_kwh)} ${unit} · ${t(`state.${periods[0].state}`)}` : t('prices.noPeriods')"
+          :sub="periods[0] ? `${num(periodMean(periods[0]))} ${unit} · ${t(`state.${periods[0].state}`)}` : t('prices.noPeriods')"
         />
         <StatTile :label="t('nav.status')" :value="health?.status === 'ok' ? t('status.ok') : t('status.degraded')" :sub="forecastSub">
           <div class="small"><RouterLink to="/status">{{ t("status.title") }}</RouterLink></div>
@@ -254,7 +308,7 @@ const forecastSub = computed(() => {
             <tbody>
               <tr v-for="p in periods" :key="p.start">
                 <td>{{ dayTime(p.start) }}–{{ time(p.end) }}</td>
-                <td class="num">{{ num(p.mean_price_snt_kwh) }} {{ unit }}</td>
+                <td class="num">{{ num(periodMean(p)) }} {{ unit }}</td>
                 <td><StateBadge :state="p.state" /></td>
               </tr>
             </tbody>
@@ -297,3 +351,11 @@ const forecastSub = computed(() => {
     </template>
   </section>
 </template>
+
+<style scoped>
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+</style>

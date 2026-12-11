@@ -117,6 +117,7 @@ def cmd_backfill(args: argparse.Namespace) -> int:
         what,
         weather_runs_per_day=args.weather_runs_per_day or None,
         wait_for_quota=args.wait_for_quota,
+        newest_first=args.newest_first,
     )
     if failures:
         logging.error("backfill incomplete, %d failure(s); rerun to fetch the rest:", len(failures))
@@ -419,6 +420,11 @@ def main(argv: list[str] | None = None) -> int:
         "--wait-for-quota",
         action="store_true",
         help="at the cap or the API's limit, wait for the next hour/day instead of stopping",
+    )
+    p_backfill.add_argument(
+        "--newest-first",
+        action="store_true",
+        help="fetch weather runs from the latest back to --since (recent history is usable sooner)",
     )
     p_backfill.set_defaults(func=cmd_backfill)
     p_backtest = sub.add_parser("backtest", help="score baseline models on stored prices (phase 3)")
