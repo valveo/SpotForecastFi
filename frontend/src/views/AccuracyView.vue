@@ -152,6 +152,7 @@ const dailyOption = computed(() => {
       <div class="grid-2">
         <div class="card">
           <h2>{{ t("acc.mae") }}</h2>
+          <div class="table-wrap">
           <table>
             <thead>
               <tr>
@@ -174,6 +175,7 @@ const dailyOption = computed(() => {
               </tr>
             </tbody>
           </table>
+          </div>
           <p class="muted small" style="margin: 8px 0 0">{{ unit }}. {{ t("acc.coverageHint") }}</p>
         </div>
         <div class="card">
