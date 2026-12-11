@@ -374,3 +374,23 @@ def test_backfill_newest_first(db, tmp_path):
     )
     assert failures == [] and len(seen) >= 2
     assert seen == sorted(seen, reverse=True)
+
+
+@needs_db
+def test_backfill_run_hours(db, tmp_path):
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.params["run"])
+        return handler_for()(request)
+
+    clock = FakeClock(datetime(2026, 12, 12, 8, tzinfo=UTC))
+    collector = _quota_collector(db, tmp_path, httpx.MockTransport(handler), clock)
+    failures = collector.backfill(
+        datetime(2026, 12, 9).date(),
+        datetime(2026, 12, 11).date(),
+        {"weather"},
+        now=clock.now,
+        run_hours=(0,),
+    )
+    assert failures == [] and seen and all(r.endswith("T00:00") for r in seen)
