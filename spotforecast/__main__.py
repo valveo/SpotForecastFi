@@ -239,6 +239,11 @@ def cmd_train(args: argparse.Namespace) -> int:
         "test_until": str(args.until),
         "by_model": metrics,
     }
+    from spotforecast.evaluation.acceptance import evaluate
+
+    acceptance = evaluate(model.manifest["metrics"])
+    model.manifest["acceptance"] = acceptance.as_dict()
+    print("\n" + acceptance.report())
     model.manifest["price_sources"] = _price_sources(engine)
     out = Path(args.out or f"/data/models/local-{datetime.now(UTC):%Y%m%dT%H%M}")
     model.save(out)
@@ -272,6 +277,13 @@ def cmd_package_model(args: argparse.Namespace) -> int:
             "before publishing it",
             ", ".join(sorted(set(sources) - {"entsoe"})),
         )
+    from spotforecast.evaluation.acceptance import evaluate
+
+    acceptance = evaluate(manifest.get("metrics"))
+    print(acceptance.report())
+    if not acceptance.accepted and not args.force:
+        logging.error("model does not beat the baselines on its test set; --force to package anyway")
+        return 1
     try:
         path = package(model_dir, Path(args.out))
     except (ModelError, OSError, ValueError, KeyError) as exc:
@@ -304,6 +316,13 @@ def cmd_verify_model(args: argparse.Namespace) -> int:
     print(
         f"{archive.name}: ok, cutoff {model.manifest['training_cutoff']}, sha256 {model.manifest['sha256']}"
     )
+    from spotforecast.evaluation.acceptance import evaluate
+
+    acceptance = evaluate(model.manifest.get("metrics"))
+    print(acceptance.report())
+    if args.require_accepted and not acceptance.accepted:
+        logging.error("%s: not accepted for release", archive.name)
+        return 1
     return 0
 
 
@@ -446,12 +465,20 @@ def main(argv: list[str] | None = None) -> int:
     p_package = sub.add_parser("package-model", help="make a release archive of a trained model")
     p_package.add_argument("model_dir")
     p_package.add_argument("--out", default=".", help="output directory")
+    p_package.add_argument(
+        "--force", action="store_true", help="package even if the model does not beat the baselines"
+    )
     p_package.set_defaults(func=cmd_package_model)
     p_verify = sub.add_parser("verify-model", help="check a model archive (and its Sigstore bundle)")
     p_verify.add_argument("archive")
     p_verify.add_argument("--bundle", help="Sigstore bundle; without it only the contents are checked")
     p_verify.add_argument("--repo", default="valveo/SpotForecastFi")
     p_verify.add_argument("--tag", help="release tag the bundle was made for")
+    p_verify.add_argument(
+        "--require-accepted",
+        action="store_true",
+        help="fail unless the model beat the baselines on its locked test set (PLAN.md section 9)",
+    )
     p_verify.set_defaults(func=cmd_verify_model)
     p_update = sub.add_parser("update-models", help="install signed prebuilt models from GitHub Releases")
     p_update.add_argument("--once", action="store_true", help="check once and exit")

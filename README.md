@@ -168,6 +168,11 @@ The last 90 days are the locked test, the 60 days before them the validation per
 format plus a JSON manifest with the feature list and a SHA-256 checksum; loading
 refuses a changed file or a different feature schema.
 
+`train` ends with an acceptance check (PLAN.md section 9) on the locked test, for D+2:
+the model must beat the best baseline in cheapest-3-hours hit rate, MAE and regret, on
+the same test days (at least 30). A 10 % improvement is the target and is reported, not
+required. The result is stored in the manifest as `acceptance`.
+
 ### Prebuilt models (signed releases)
 
 A new installation does not need its own history to forecast: `model-updater` fetches the
@@ -198,7 +203,9 @@ docker compose run --rm --no-deps -v "$PWD":/work:ro model-updater verify-model 
 Maintainers publish a model with `python -m spotforecast package-model <model dir>` and
 attach the archive to a new release; the workflow signs it. Prefer a model trained on
 ENTSO-E prices for a public release: `manifest.json` lists the price sources it was
-trained on, and `package-model` warns about any other source.
+trained on, and `package-model` warns about any other source. `package-model` refuses a
+model that failed the acceptance check (`--force` overrides, for testing), and the release
+workflow signs only models that pass it (`verify-model --require-accepted`).
 
 ### Forecast, API and web UI
 
