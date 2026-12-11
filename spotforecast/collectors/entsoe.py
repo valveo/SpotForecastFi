@@ -142,7 +142,10 @@ class EntsoeClient:
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._token = token
-        self._client = httpx.Client(base_url=base_url, timeout=timeout_s, transport=transport)
+        # The full URL, not httpx's base_url: base_url adds a trailing slash, and
+        # ENTSO-E answers /api/ with 404.
+        self._url = base_url
+        self._client = httpx.Client(timeout=timeout_s, transport=transport)
         self._max_attempts = max_attempts
         self._backoff_base_s = backoff_base_s
         self._sleep = sleep
@@ -160,7 +163,7 @@ class EntsoeClient:
     def _get(self, params: dict[str, str]) -> httpx.Response:
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = self._client.get("", params={**params, "securityToken": self._token})
+                response = self._client.get(self._url, params={**params, "securityToken": self._token})
             except httpx.TransportError as exc:
                 if attempt == self._max_attempts:
                     raise EntsoeError(f"network error: {exc.__class__.__name__}") from exc
