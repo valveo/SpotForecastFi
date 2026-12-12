@@ -150,3 +150,25 @@ def test_residual_target_corrects_a_level_shift():
         bias[name] = float(np.mean(errs))
     assert bias["level"] < -20  # stuck at the old level
     assert abs(bias["residual"]) < 10, bias
+
+
+def test_local_model_order_ignores_directory_names(trained, tmp_path):
+    import json
+    import shutil
+
+    _, path = trained
+    models = tmp_path / "models"
+
+    def copy(name, trained_at, accepted):
+        d = models / name
+        shutil.copytree(path, d)
+        m = json.loads((d / "manifest.json").read_text())
+        m["trained_at"] = trained_at
+        m["acceptance"] = {} if accepted is None else {"accepted": accepted}
+        (d / "manifest.json").write_text(json.dumps(m))
+
+    copy("local-20261212T0415", "2026-12-12T04:15:00+00:00", True)
+    copy("zzz-experiment", "2026-12-12T05:00:00+00:00", False)  # sorts high, newer, rejected
+    copy("local-old", "2026-11-01T00:00:00+00:00", None)
+    order = [p.name for p in service.model_candidates(service.ForecasterSettings(models_dir=models))]
+    assert order == ["local-20261212T0415", "local-old", "zzz-experiment"]

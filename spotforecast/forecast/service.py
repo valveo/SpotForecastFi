@@ -49,10 +49,25 @@ class ForecasterSettings:
     horizon_hours: int = HORIZON_HOURS
 
 
+def _local_order(directory: Path) -> tuple[int, str]:
+    """Sort key for local models: accepted before unknown before rejected, then newest
+    `trained_at`. The directory name plays no part, so `train --out <any name>` cannot
+    promote a model just by sorting high."""
+    try:
+        manifest = json.loads((directory / MANIFEST_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return (0, "")
+    accepted = (manifest.get("acceptance") or {}).get("accepted")
+    rank = {True: 2, None: 1, False: 0}.get(accepted, 1)
+    return (rank, str(manifest.get("trained_at", "")))
+
+
 def model_candidates(settings: ForecasterSettings) -> list[Path]:
     """MODEL_DIR if set; else signed release models (newest first), then local ones.
 
     A local model is used only when no release model loads, or when MODEL_DIR pins it.
+    Among local models, one that passed the acceptance check comes first, then the
+    newest by training time; a model that failed it is used only if nothing else loads.
     """
     if settings.model_dir:
         return [settings.model_dir]
@@ -63,6 +78,7 @@ def model_candidates(settings: ForecasterSettings) -> list[Path]:
             for p in settings.models_dir.glob(f"*/{MANIFEST_FILE}")
             if not p.parent.name.startswith((RELEASE_DIR_PREFIX, "."))
         ),
+        key=_local_order,
         reverse=True,
     )
     return [*releases, *local]
