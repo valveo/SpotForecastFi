@@ -286,3 +286,26 @@ def test_median_error_separates_spikes_from_level_bias():
     )
     s = score_day(forecast, actual, raw)
     assert s.bias_eur_mwh < -25 and s.median_error_eur_mwh == 0
+
+
+def test_debiased_removes_a_constant_level_error_without_leaking():
+    from spotforecast.models.bias import debiased
+
+    hours = pd.date_range("2026-10-01T00:00Z", "2026-11-30T00:00Z", freq="h")
+    rng = np.random.default_rng(0)
+    hourly = pd.Series(
+        50 + 20 * np.sin(np.arange(len(hours)) / 24 * 2 * np.pi) + rng.normal(0, 3, len(hours)), index=hours
+    )
+    calls = []
+
+    def low(decision, hrs):  # a model that is right in shape, 30 EUR/MWh too low
+        calls.append(decision)
+        return hourly.reindex(hrs) - 30
+
+    fixed = debiased(low, hourly, window_days=7)
+    (decision,) = decision_times(date(2026, 11, 20), date(2026, 11, 20))
+    target = day_hours(date(2026, 11, 22))
+    error = (fixed(decision, target) - hourly.reindex(target)).mean()
+    assert abs(error) < 1e-9
+    # The correction uses only forecasts issued before the decision.
+    assert all(c <= decision for c in calls)

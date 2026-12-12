@@ -244,6 +244,20 @@ def cmd_train(args: argparse.Namespace) -> int:
         "test_until": str(args.until),
         "by_model": metrics,
     }
+    # Diagnostic only, not part of acceptance: the same model with a level correction
+    # from its own recent D+1 errors (spotforecast.models.bias).
+    from spotforecast.models.bias import WINDOW_DAYS, debiased
+
+    variant = run_backtest(
+        debiased(candidates["weather"], hourly), hourly, raw, test_first, args.until, offsets=OFFSETS
+    )
+    summary = compare(results | {"weather-debiased": variant})["weather-debiased"]
+    model.manifest["metrics"]["variants"] = {
+        "weather-debiased": {str(k): v for k, v in summary.round(4).to_dict(orient="index").items()}
+        | {"window_days": WINDOW_DAYS}
+    }
+    print(f"\n== weather-debiased ({WINDOW_DAYS}-day D+1 level correction, diagnostic) ==")
+    print(summary.round(3).to_string())
     from spotforecast.evaluation.acceptance import acceptance_manifest, full_report
 
     model.manifest["acceptance"] = acceptance_manifest(model.manifest["metrics"])
