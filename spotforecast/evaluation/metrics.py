@@ -119,6 +119,9 @@ class DayScores:
     regret3_eur_mwh: float
     mae_eur_mwh: float
     bias_eur_mwh: float
+    # Median of the hourly errors: near zero for an unbiased P50 model even when
+    # price spikes make the mean error (bias) negative.
+    median_error_eur_mwh: float
     rmse_eur_mwh: float
 
 
@@ -133,5 +136,6 @@ def score_day(forecast: pd.Series, actual: pd.Series, actual_raw: pd.DataFrame) 
         regret3_eur_mwh=regret(f, actual_raw, 3),
         mae_eur_mwh=float(err.abs().mean()),
         bias_eur_mwh=float(err.mean()),
+        median_error_eur_mwh=float(err.median()),
         rmse_eur_mwh=float(np.sqrt((err**2).mean())),
     )

@@ -260,6 +260,12 @@ passed the acceptance check is preferred, then the newest by training time (not 
 directory name); one that failed it is used only if nothing else loads. A directory whose
 name starts with `.` is never picked up, which is a safe place for experiments.
 
+With several local models (for example `--target level` and `--target residual`), the
+forecaster picks a model per lead day: among those accepted for that day, the one with
+the lowest regret on its locked test (the cheapest-period cost, the metric that matters
+for steering consumption). The log line "lead days by model" shows the choice; each
+forecast row records the model version that made it.
+
 Check an archive by hand:
 
 ```sh

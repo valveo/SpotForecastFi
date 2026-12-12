@@ -150,6 +150,7 @@ def test_score_day_runs():
     scores = score_day(actual + 1, actual, raw_from(actual))
     assert scores.mae_eur_mwh == pytest.approx(1.0)
     assert scores.bias_eur_mwh == pytest.approx(1.0)
+    assert scores.median_error_eur_mwh == pytest.approx(1.0)
     assert scores.regret3_eur_mwh == 0
 
 
@@ -271,3 +272,17 @@ def test_backtest_reports_skipped_days_and_compares_on_common_sample():
     assert (both["full"]["days"] == 20).all()
     # On the identical days the two models' scores are identical.
     assert both["full"]["mae_eur_mwh"].tolist() == pytest.approx(both["picky"]["mae_eur_mwh"].tolist())
+
+
+def test_median_error_separates_spikes_from_level_bias():
+    from spotforecast.evaluation.metrics import score_day
+
+    hours = pd.date_range("2026-01-05T22:00Z", periods=24, freq="h")
+    actual = pd.Series(50.0, hours)
+    actual.iloc[17:19] = 400.0  # evening spike
+    forecast = pd.Series(50.0, hours)
+    raw = pd.DataFrame(
+        {"valid_from": hours, "valid_to": hours + pd.Timedelta(hours=1), "price": actual.to_numpy()}
+    )
+    s = score_day(forecast, actual, raw)
+    assert s.bias_eur_mwh < -25 and s.median_error_eur_mwh == 0
