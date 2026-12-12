@@ -126,3 +126,23 @@ describe("block boundaries in other site zones", () => {
     expect(blocks.filter((b) => b.day === "2026-06-10")).toHaveLength(3);
   });
 });
+
+describe("the row that crosses from the last hourly day into D+4", () => {
+  it("also counts for the first D+4 block (Asia/Kolkata, +05:30)", () => {
+    const tz = "Asia/Kolkata";
+    const now = Date.parse("2026-06-05T06:00:00Z"); // 11:30 local on 5.6: D+4 = 9.6
+    const start = Date.parse("2026-06-08T12:00:00Z"); // 17:30 local on D+3
+    const list: Row[] = Array.from({ length: 36 }, (_, i) => ({
+      start: new Date(start + i * 3600e3).toISOString(),
+      end: new Date(start + (i + 1) * 3600e3).toISOString(),
+      state: "forecast",
+      p: 1,
+      lo: 0,
+      hi: 2,
+    }));
+    const { hourly, blocks } = splitHorizon(list, now, tz, (r) => r.p, (r) => r.lo, (r) => r.hi);
+    // 18:00-19:00Z = 23:30 on D+3 .. 00:30 on D+4: listed hourly, and part of the D+4 night block.
+    expect(hourly.some((r) => r.start === "2026-06-08T18:00:00.000Z")).toBe(true);
+    expect(blocks.filter((b) => b.day === "2026-06-09").map((b) => b.part)).toEqual(["night", "day", "evening"]);
+  });
+});

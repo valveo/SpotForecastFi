@@ -85,14 +85,17 @@ export function splitHorizon<T extends Interval & { state: string }>(
   const hourly: T[] = [];
   const late = new Map<string, T[]>();
   for (const r of rows) {
-    const lead = leadDay(r.start, now, tz);
-    if (lead <= hourlyDays || r.state === "confirmed") {
+    if (r.state === "confirmed") {
       hourly.push(r);
       continue;
     }
     // A row that crosses local midnight (a site zone with a non-whole-hour offset)
-    // belongs to both days; meanBetween/covered clip it to each block.
-    for (const day of new Set([localDay(r.start, tz), localDay(Date.parse(r.end) - 1, tz)])) {
+    // belongs to both days: it is listed hourly if it starts on an hourly day, and
+    // its part in a block day counts there too (meanBetween/covered clip it).
+    const days = new Set([localDay(r.start, tz), localDay(Date.parse(r.end) - 1, tz)]);
+    if (leadDay(r.start, now, tz) <= hourlyDays) hourly.push(r);
+    for (const day of days) {
+      if (leadDay(localMidnight(day, tz), now, tz) <= hourlyDays) continue;
       late.set(day, [...(late.get(day) ?? []), r]);
     }
   }

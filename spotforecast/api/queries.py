@@ -19,7 +19,11 @@ def confirmed_prices(conn: Connection, area: str, start: datetime, end: datetime
 
 
 def latest_forecast(conn: Connection, start: datetime, end: datetime) -> list[dict]:
-    """Newest issued forecast per hour, preferring the active model over the baseline."""
+    """Newest issued forecast per hour, preferring a model row over the baseline.
+
+    Ties are broken by version name, never by which model is active now, so a
+    later activation does not change which stored forecast an hour shows.
+    """
     rows = conn.execute(
         text(
             """
@@ -27,10 +31,8 @@ def latest_forecast(conn: Connection, start: datetime, end: datetime) -> list[di
                    f.valid_from, f.valid_to, f.p10, f.p50, f.p90, f.p_negative, f.p_high,
                    f.status, f.issued_at, f.model_version
             FROM price_forecasts f
-            JOIN model_versions m ON m.version = f.model_version
             WHERE f.valid_from >= :start AND f.valid_from < :end
-            ORDER BY f.valid_from, f.issued_at DESC, (f.status = 'ok') DESC, m.active DESC,
-                     f.model_version
+            ORDER BY f.valid_from, f.issued_at DESC, (f.status = 'ok') DESC, f.model_version
             """
         ),
         {"start": start, "end": end},
@@ -82,10 +84,9 @@ def hourly_actuals(conn: Connection, area: str, start: datetime, end: datetime) 
 _LEAD_FORECASTS = text(
     """
     WITH f AS (
-        SELECT f.valid_from, f.p10, f.p50, f.p90, f.issued_at, f.model_version, f.status, m.active,
+        SELECT f.valid_from, f.p10, f.p50, f.p90, f.issued_at, f.model_version, f.status,
                CAST(f.valid_from AT TIME ZONE 'Europe/Helsinki' AS date) AS day
         FROM price_forecasts f
-        JOIN model_versions m ON m.version = f.model_version
         WHERE f.valid_from >= :start AND f.valid_from < :end AND f.p50 IS NOT NULL
     ),
     leads AS (SELECT generate_series(1, 3) AS lead_days),
@@ -99,7 +100,7 @@ _LEAD_FORECASTS = text(
            lead_days, valid_from, p10, p50, p90, issued_at, model_version
     FROM cut
     WHERE issued_at < decision_time AND issued_at >= decision_time - interval '1 day'
-    ORDER BY lead_days, valid_from, issued_at DESC, (status = 'ok') DESC, active DESC, model_version
+    ORDER BY lead_days, valid_from, issued_at DESC, (status = 'ok') DESC, model_version
     """
 )
 

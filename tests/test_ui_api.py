@@ -180,6 +180,36 @@ def test_metrics_counts_only_forecasts_from_before_the_auction(db):
 
 
 @needs_db
+def test_tied_forecasts_do_not_depend_on_the_active_model(db):
+    from spotforecast.api.queries import latest_forecast, lead_forecasts
+
+    issued = datetime(2026, 12, 8, 9, tzinfo=UTC)
+    day_start = datetime(2026, 12, 8, 22, tzinfo=UTC)
+    with db.begin() as conn:
+        _model(conn, "m-a", active=True)
+        _model(conn, "m-b", active=False)
+        conn.execute(
+            text(
+                "INSERT INTO price_forecasts(model_version, issued_at, valid_from, valid_to, p50, status) "
+                "VALUES (:v, :i, :f, :f + interval '1 hour', :p, 'ok')"
+            ),
+            [{"v": v, "i": issued, "f": day_start, "p": p} for v, p in (("m-a", 1.0), ("m-b", 2.0))],
+        )
+
+    def chosen():
+        end = day_start + H
+        with db.connect() as conn:
+            latest = [r["model_version"] for r in latest_forecast(conn, day_start, end)]
+            leads = [r["model_version"] for r in lead_forecasts(conn, day_start, end)]
+        return latest, leads
+
+    before = chosen()
+    with db.begin() as conn:
+        conn.execute(text("UPDATE model_versions SET active = (version = 'm-b')"))
+    assert chosen() == before == (["m-a"], ["m-a"])
+
+
+@needs_db
 def test_production_and_outages(db):
     now = datetime(2026, 12, 10, 0, 20, tzinfo=UTC)
     t = datetime(2026, 12, 10, tzinfo=UTC)
