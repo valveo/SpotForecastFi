@@ -290,6 +290,14 @@ models, or the one directory named by `MODEL_DIR`. Without a model, or when weat
 the four-week median baseline and marks those hours `degraded`, so the API always has
 something to show. Open `http://127.0.0.1:8000/` for the web UI; the API docs are at `/docs`.
 
+Level correction: each model's forecast (P10, P50 and P90 alike) is shifted by the mean
+error of that model's own D+1 forecasts over the last `LEVEL_CORRECTION_DAYS` (default 14)
+days with known prices. The past days are re-forecast from the model itself, so stored
+forecasts never feed back. On the 2026 autumn test period this cut the bias from about
+-30 to -4 EUR/MWh and left the cheapest-hours ranking unchanged; MAE rose by about
+1 EUR/MWh. `train` reports this variant under `metrics.variants`. Set
+`LEVEL_CORRECTION_DAYS=0` to turn it off.
+
 The web UI (Finnish or English, following the browser; switch at the top right) has five views:
 
 - **Prices**: confirmed prices and the 72 h forecast with its P10–P90 range, the price now,
@@ -440,6 +448,7 @@ See [.env.example](.env.example) for every setting with its default. The main on
 | `API_BIND`, `API_PORT` | Where the API and web UI listen (default `127.0.0.1:8000`) |
 | `SPOTFORECAST_VERSION` | Image tag: `latest`, `edge` or a release such as `0.1` |
 | `MODEL_UPDATES`, `MODEL_PIN`, `MODEL_REPO`, `MODEL_DIR` | Prebuilt model fetching, see above |
+| `LEVEL_CORRECTION_DAYS` | Forecaster level correction window in days, `0` = off (default 14) |
 | `ARCHIVE_DATASETS`, `ARCHIVE_INTERVAL_MINUTES`, `ARCHIVE_RETENTION_DAYS` | Fingrid archive; retention 0 keeps everything (keep it at 0 until the data has been imported into the database) |
 
 Each container gets only the settings and secrets it needs. `docker-compose.yml`

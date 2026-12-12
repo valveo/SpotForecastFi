@@ -156,6 +156,7 @@ services:
     environment:
       <<: [*log-env, *db-env, *weather-env]
       MODEL_DIR: ${MODEL_DIR:-}
+      LEVEL_CORRECTION_DAYS: ${LEVEL_CORRECTION_DAYS:-14}
     networks: [internal]
     volumes:
       - models:/data/models:ro

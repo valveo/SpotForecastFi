@@ -22,30 +22,48 @@ Model = Callable[[pd.Timestamp, pd.DatetimeIndex], pd.Series]
 WINDOW_DAYS = 14
 
 
+MIN_DAYS = 3  # fewer known days than this: no correction
+
+
+def recent_shift(
+    forecast: Model,
+    hourly: pd.Series,
+    decision: pd.Timestamp,
+    window_days: int = WINDOW_DAYS,
+    decision_at: time = time(10, 0),
+    cache: dict | None = None,
+) -> float:
+    """Mean error (forecast - actual) of the model's D+1 forecasts over the last
+    window_days days whose prices are public at `decision`; 0.0 with too few days.
+
+    Each past day is forecast as it would have been at decision_at the day before,
+    from the model itself, so stored (already corrected) forecasts never feed back.
+    """
+    past = {} if cache is None else cache
+    known = last_known_day(decision)
+    errors = []
+    for i in range(window_days):
+        day = known - timedelta(days=i)
+        if day not in past:
+            (issued,) = decision_times(day - timedelta(days=1), day - timedelta(days=1), decision_at)
+            hours = day_hours(day)
+            past[day] = forecast(issued, hours).reindex(hours)
+        err = (past[day] - hourly.reindex(day_hours(day))).dropna()
+        if len(err):
+            errors.append(err)
+    if len(errors) < MIN_DAYS:
+        return 0.0
+    return float(pd.concat(errors).mean())
+
+
 def debiased(
     forecast: Model, hourly: pd.Series, window_days: int = WINDOW_DAYS, decision_at: time = time(10, 0)
 ) -> Model:
     """forecast minus its mean D+1 error over the last window_days known days."""
-    past: dict = {}
-
-    def d1_forecast(day) -> pd.Series:
-        if day not in past:
-            (decision,) = decision_times(day - timedelta(days=1), day - timedelta(days=1), decision_at)
-            hours = day_hours(day)
-            past[day] = forecast(decision, hours).reindex(hours)
-        return past[day]
-
-    def shift_at(decision: pd.Timestamp) -> float:
-        known = last_known_day(decision)
-        errors = []
-        for i in range(window_days):
-            day = known - timedelta(days=i)
-            err = (d1_forecast(day) - hourly.reindex(day_hours(day))).dropna()
-            if len(err):
-                errors.append(err)
-        return float(pd.concat(errors).mean()) if errors else 0.0
+    cache: dict = {}
 
     def corrected(decision: pd.Timestamp, hours: pd.DatetimeIndex) -> pd.Series:
-        return forecast(decision, hours) - shift_at(decision)
+        shift = recent_shift(forecast, hourly, decision, window_days, decision_at, cache)
+        return forecast(decision, hours) - shift
 
     return corrected
