@@ -215,8 +215,10 @@ class WeatherModel:
 def conformal_shift(scores: np.ndarray, coverage: float) -> float:
     """The split-conformal quantile: the ceil((n+1)*coverage)-th smallest score.
 
-    An actual order statistic, not an interpolated quantile, so the finite-sample
-    guarantee holds; when n is too small for that rank the largest score is used.
+    An actual order statistic, not an interpolated quantile: the finite-sample
+    correction under exchangeability. Hourly prices are dependent and the same
+    validation rows also drive early stopping, so the coverage is a target, not a
+    guarantee. When n is too small for that rank the largest score is used.
     """
     ordered = np.sort(np.asarray(scores, dtype=float))
     rank = min(len(ordered), int(np.ceil((len(ordered) + 1) * coverage)))
