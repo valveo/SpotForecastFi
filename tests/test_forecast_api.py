@@ -110,8 +110,23 @@ def test_model_forecast_and_api(seeded, tmp_path):
     train(rows, LOCS, pd.Timestamp("2025-10-20T00:00Z"), {"model": "ecmwf_ifs"}, max_rounds=200).save(
         tmp_path / "local-1"
     )
+    # A second local model (a copy, so the same version) claiming a better D+3: the
+    # per-lead-day path must still store one active version and valid rows.
+    import json
+    import shutil
+
+    shutil.copytree(tmp_path / "local-1", tmp_path / "local-2")
+    m2 = json.loads((tmp_path / "local-2" / "manifest.json").read_text())
+    m1 = json.loads((tmp_path / "local-1" / "manifest.json").read_text())
+    m1["metrics"] = {"by_model": {"weather": {"1": {"regret3_eur_mwh": 1}, "3": {"regret3_eur_mwh": 9}}}}
+    m2["metrics"] = {"by_model": {"weather": {"1": {"regret3_eur_mwh": 9}, "3": {"regret3_eur_mwh": 1}}}}
+    (tmp_path / "local-1" / "manifest.json").write_text(json.dumps(m1))
+    (tmp_path / "local-2" / "manifest.json").write_text(json.dumps(m2))
     settings = service.ForecasterSettings(models_dir=tmp_path, locations=LOCS)
     service.run_once(db, settings, NOW)
+    with db.connect() as conn:
+        active = conn.execute(text("SELECT count(*) FROM model_versions WHERE active")).scalar()
+    assert active == 1
     with db.connect() as conn:
         statuses = dict(conn.execute(text("SELECT status, count(*) FROM price_forecasts GROUP BY 1")).all())
     assert statuses.get("ok", 0) > 40

@@ -84,19 +84,66 @@ def model_candidates(settings: ForecasterSettings) -> list[Path]:
     return [*releases, *local]
 
 
+def _load(directory: Path, settings: ForecasterSettings) -> WeatherModel | None:
+    try:
+        model = WeatherModel.load(directory, settings.locations)
+    except (ModelError, OSError, ValueError, KeyError) as exc:
+        log.warning("skip model %s: %s", directory, exc)
+        return None
+    model.manifest["_dir"] = str(directory)
+    info = directory / RELEASE_INFO
+    if info.exists():
+        model.manifest["release"] = json.loads(info.read_text(encoding="utf-8"))
+    return model
+
+
 def find_model(settings: ForecasterSettings) -> WeatherModel | None:
     for directory in model_candidates(settings):
-        try:
-            model = WeatherModel.load(directory, settings.locations)
-        except (ModelError, OSError, ValueError, KeyError) as exc:
-            log.warning("skip model %s: %s", directory, exc)
-            continue
-        model.manifest["_dir"] = str(directory)
-        info = directory / RELEASE_INFO
-        if info.exists():
-            model.manifest["release"] = json.loads(info.read_text(encoding="utf-8"))
-        return model
+        model = _load(directory, settings)
+        if model is not None:
+            return model
     return None
+
+
+def find_models(settings: ForecasterSettings) -> list[WeatherModel]:
+    """The models to choose from per lead day: the pinned one, else the newest release
+    that loads, else every local model that loads (in model_candidates order)."""
+    if settings.model_dir:
+        model = _load(settings.model_dir, settings)
+        return [model] if model else []
+    local: list[WeatherModel] = []
+    for directory in model_candidates(settings):
+        model = _load(directory, settings)
+        if model is None:
+            continue
+        if directory.name.startswith(RELEASE_DIR_PREFIX):
+            return [model]
+        local.append(model)
+    return local
+
+
+def _regret(model: WeatherModel, offset: int) -> float:
+    """The model's own locked-test regret for the lead day (lower is better)."""
+    row = ((model.manifest.get("metrics") or {}).get("by_model") or {}).get("weather", {}).get(str(offset))
+    try:
+        value = float((row or {}).get("regret3_eur_mwh"))
+    except (TypeError, ValueError):
+        return float("inf")
+    return value if np.isfinite(value) else float("inf")
+
+
+def assign_models(models: list[WeatherModel]) -> dict[int, WeatherModel]:
+    """Lead day -> model. Each lead day goes to the model accepted for it with the lowest
+    regret on its locked test (cheapest-period cost, the steering metric); ties and
+    models without metrics keep the model_candidates order. Today (0) follows D+1."""
+    chosen: dict[int, WeatherModel] = {}
+    for offset in range(1, MAX_OFFSET + 1):
+        eligible = [m for m in models if offset in model_offsets(m)]
+        if eligible:
+            chosen[offset] = min(eligible, key=lambda m: _regret(m, offset))  # min is stable
+    if chosen:
+        chosen[0] = chosen.get(1) or chosen[min(chosen)]
+    return chosen
 
 
 def model_version(model: WeatherModel) -> str:
@@ -139,38 +186,58 @@ def extended_hours(hours: pd.DatetimeIndex, now: pd.Timestamp, offsets: set[int]
 
 
 def forecast_frame(
-    data: FeatureData, model: WeatherModel | None, now: pd.Timestamp, hours: pd.DatetimeIndex
+    data: FeatureData,
+    model: WeatherModel | dict[int, WeatherModel] | None,
+    now: pd.Timestamp,
+    hours: pd.DatetimeIndex,
 ) -> tuple[pd.DataFrame, str]:
-    """p10/p50/p90/status per hour and the version that produced the P50.
+    """p10/p50/p90/status/version per hour, and the primary version (the one for D+1).
 
-    `hours` is the baseline horizon (72 h); with a model, hours beyond it that the
-    model covers (accepted lead day, weather available) are added.
+    `model` is one model or a lead day -> model mapping (see assign_models). `hours` is
+    the baseline horizon (72 h); hours beyond it that a model covers (accepted lead day,
+    weather available) are added.
     """
+    if isinstance(model, WeatherModel):
+        by_offset = {o: model for o in model_offsets(model)}
+    else:
+        by_offset = dict(model or {})
     fi = data.prices.get("FI", pd.Series(dtype=float))
     base = median_4_weeks(fi, now, hours).fillna(same_hour_last_week(fi, now, hours))
-    out = pd.DataFrame({"p10": np.nan, "p50": base, "p90": np.nan, "status": "degraded"}, index=hours)
-    version = BASELINE_VERSION
-    if model is not None:
-        offsets = model_offsets(model)
-        all_hours = extended_hours(hours, now, offsets)
+    out = pd.DataFrame(
+        {"p10": np.nan, "p50": base, "p90": np.nan, "status": "degraded", "version": BASELINE_VERSION},
+        index=hours,
+    )
+    primary = BASELINE_VERSION
+    if by_offset:
+        all_hours = extended_hours(hours, now, set(by_offset))
         feats = build_features(data, now, all_hours)
-        usable = has_weather(feats) & feats["day_offset"].astype(int).isin(offsets)
-        if usable.any():
-            pred = model.predict(feats[usable])
-            version = model_version(model)
-            out = out.reindex(all_hours)
+        offsets = feats["day_offset"].astype(int)
+        covered = has_weather(feats)
+        out = out.reindex(all_hours)
+        predicted = pd.Index([])
+        for m in {id(m): m for m in by_offset.values()}.values():
+            mine = covered & offsets.isin([o for o, x in by_offset.items() if x is m])
+            if not mine.any():
+                continue
+            pred = m.predict(feats[mine])
             for col in ("p10", "p50", "p90"):
                 out.loc[pred.index, col] = pred[col]
             out.loc[pred.index, "status"] = "ok"
-            # Beyond the baseline horizon only model hours are kept.
-            out = out[out.index.isin(hours) | out.index.isin(pred.index)]
+            out.loc[pred.index, "version"] = model_version(m)
+            predicted = predicted.union(pred.index)
+        if len(predicted):
+            first = by_offset.get(1) or by_offset[min(by_offset)]
+            primary = model_version(first)
         else:
             log.warning("no weather run covers the horizon; using the baseline")
+        # Beyond the baseline horizon only model hours are kept.
+        out = out[out.index.isin(hours) | out.index.isin(predicted)]
     out.loc[out["p50"].isna(), "status"] = "unavailable"
-    return out, version
+    out.loc[out["status"] != "ok", "version"] = BASELINE_VERSION
+    return out, primary
 
 
-def _ensure_version(conn, version: str, model: WeatherModel | None) -> None:
+def _ensure_version(conn, version: str, model: WeatherModel | None, activate: bool = True) -> None:
     if model is not None and version != BASELINE_VERSION:
         values = {
             "version": version,
@@ -199,6 +266,8 @@ def _ensure_version(conn, version: str, model: WeatherModel | None) -> None:
             "metrics": {},
         }
     conn.execute(insert(ModelVersion).values(**values).on_conflict_do_nothing())
+    if not activate:
+        return
     active = conn.execute(select(ModelVersion.version).where(ModelVersion.active)).scalar()
     if active != version:
         conn.execute(update(ModelVersion).where(ModelVersion.active).values(active=False))
@@ -225,16 +294,22 @@ def run_once(engine: Engine, settings: ForecasterSettings, now: datetime | None 
     )
     if len(hours) == 0:
         return 0
-    model = find_model(settings)
-    frame, version = forecast_frame(data, model, now_ts, hours)
+    by_offset = assign_models(find_models(settings))
+    frame, version = forecast_frame(data, by_offset, now_ts, hours)
+    models = {model_version(m): m for m in by_offset.values()}
     with engine.begin() as conn:
-        _ensure_version(conn, version, model)
-        # Hours the model could not cover are stored under the baseline version.
-        for ver, part in frame.groupby(
-            frame["status"].eq("ok").map({True: version, False: BASELINE_VERSION})
-        ):
-            if ver != version:
+        # Rows of other lead-day models and the baseline first; the primary model last,
+        # so it ends up as the active one.
+        for ver in sorted(set(frame["version"]), key=lambda v: v == version):
+            if ver in models:
+                _ensure_version(conn, ver, models[ver], activate=ver == version)
+            elif ver == version:
+                _ensure_version(conn, ver, None)
+            else:
                 _ensure_version_row_only(conn, ver)
+        if version not in set(frame["version"]):
+            _ensure_version(conn, version, models.get(version))
+        for ver, part in frame.groupby("version"):
             conn.execute(
                 insert(PriceForecast).on_conflict_do_nothing(constraint="uq_price_forecasts_key"),
                 [
@@ -251,6 +326,11 @@ def run_once(engine: Engine, settings: ForecasterSettings, now: datetime | None 
                     for t, r in part.iterrows()
                 ],
             )
+    if len(models) > 1:
+        log.info(
+            "lead days by model: %s",
+            ", ".join(f"D+{o}={model_version(m)}" for o, m in sorted(by_offset.items()) if o),
+        )
     log.info(
         "forecast issued %s: %d hours, %d ok, %d degraded, %d unavailable (%s)",
         issued_at.isoformat(),

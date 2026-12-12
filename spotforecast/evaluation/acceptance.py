@@ -181,6 +181,7 @@ NOTE_COLUMNS = {
     "regret3_eur_mwh": "regret 3 h €/MWh",
     "mae_eur_mwh": "MAE €/MWh",
     "bias_eur_mwh": "bias €/MWh",
+    "median_error_eur_mwh": "median error €/MWh",
     "coverage": "coverage",
 }
 

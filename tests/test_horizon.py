@@ -172,3 +172,31 @@ def test_local_model_order_ignores_directory_names(trained, tmp_path):
     copy("local-old", "2026-11-01T00:00:00+00:00", None)
     order = [p.name for p in service.model_candidates(service.ForecasterSettings(models_dir=models))]
     assert order == ["local-20261212T0415", "local-old", "zzz-experiment"]
+
+
+def test_each_lead_day_uses_the_model_with_the_lowest_regret(trained):
+    import copy
+
+    data, path = trained
+    a, b = WeatherModel.load(path, LOCS), WeatherModel.load(path, LOCS)
+    b.manifest = copy.deepcopy(b.manifest) | {"sha256": "b" * 64}
+
+    def metrics(regrets):
+        return {"by_model": {"weather": {str(o): {"regret3_eur_mwh": r} for o, r in regrets.items()}}}
+
+    # a ("residual"): better on D+1-2; b ("level"): better on D+3-5, a rejected on D+5.
+    a.manifest["metrics"] = metrics({1: 4.9, 2: 5.7, 3: 8.3, 4: 8.0, 5: 1.0})
+    a.manifest["acceptance"] = {"accepted": True, "accepted_offsets": [1, 2, 3, 4]}
+    b.manifest["metrics"] = metrics({1: 8.0, 2: 8.1, 3: 6.8, 4: 7.2, 5: 9.5})
+    b.manifest["acceptance"] = {"accepted": True, "accepted_offsets": [1, 2, 3, 4, 5]}
+    chosen = service.assign_models([a, b])
+    assert {o: m is a for o, m in chosen.items()} == {0: True, 1: True, 2: True, 3: False, 4: False, 5: False}
+
+    now = pd.Timestamp("2025-11-20T08:00Z")
+    hours = service.target_hours(pd.Timestamp("2025-11-20T22:00Z"), now, 72)
+    frame, primary = service.forecast_frame(data, chosen, now, hours)
+    assert primary == service.model_version(a)
+    local_day = frame.index.tz_convert("Europe/Helsinki").date
+    assert (frame.loc[local_day == date(2025, 11, 21), "version"] == service.model_version(a)).all()
+    assert (frame.loc[local_day == date(2025, 11, 24), "version"] == service.model_version(b)).all()
+    assert (frame.loc[frame["status"] != "ok", "version"] == service.BASELINE_VERSION).all()
