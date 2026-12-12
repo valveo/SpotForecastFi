@@ -238,6 +238,17 @@ def test_status(db):
             ),
             {"i": now - H, "f": now, "t": now + H},
         )
+        _model(conn, "m2", active=False)
+        conn.execute(text("UPDATE model_versions SET artifact_path = '/data/models/local-residual-1'"))
+        # m2 forecast Finnish days 11.12 and 12.12 in the latest run: lead days 1 and 2.
+        for f in (now + 12 * H, now + 36 * H):
+            conn.execute(
+                text(
+                    "INSERT INTO price_forecasts(model_version, issued_at, valid_from, valid_to, p50, status) "
+                    "VALUES ('m2', :i, :f, :t, 1, 'ok')"
+                ),
+                {"i": now - H, "f": f, "t": f + H},
+            )
     body = TestClient(create_app(db, clock=lambda: now)).get("/api/v1/status").json()
     (src,) = body["sources"]
     assert src["source"] == "entsoe:A44"
@@ -245,6 +256,11 @@ def test_status(db):
     assert src["last_ok"] == (now - 3 * H).isoformat()
     assert "securityToken" not in str(body)
     assert body["models"][0]["version"] == "m1" and body["models"][0]["active"] is True
+    by_version = {m["version"]: m for m in body["models"]}
+    assert by_version["m2"]["name"] == "local-residual-1"
+    assert by_version["m2"]["serves_lead_days"] == [1, 2]
+    assert by_version["m1"]["serves_lead_days"] == []  # only baseline-degraded rows
+    assert "/data/models" not in str(body)
     assert body["forecast_runs"][0]["degraded"] == 1
 
 

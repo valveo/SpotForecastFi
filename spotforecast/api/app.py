@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import secrets
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
 import pandas as pd
@@ -573,7 +573,7 @@ def create_app(
         with db.connect() as conn:
             sources = queries.source_status(conn, now - timedelta(hours=24))
             coverage = queries.price_coverage(conn)
-            installed = queries.models(conn)
+            installed = queries.models(conn, site_settings.load(conn).timezone)
             runs = queries.forecast_runs(conn, now - timedelta(hours=48))
         return {
             "now": _iso(now),
@@ -594,10 +594,18 @@ def create_app(
                 {k: _iso(v) if isinstance(v, datetime) else v for k, v in r.items()} for r in coverage
             ],
             "models": [
-                {k: _iso(v) if isinstance(v, datetime) else v for k, v in r.items()}
+                {
+                    k: _iso(v) if isinstance(v, datetime) else v
+                    for k, v in r.items()
+                    if k not in ("artifact_path", "lead_days")
+                }
                 | {
+                    # Directory name only: the full path is an internal detail.
+                    "name": PurePosixPath(r["artifact_path"]).name or None,
                     "accepted_offsets": (r.get("metrics") or {}).get("accepted_offsets"),
                     "validation_coverage": (r.get("metrics") or {}).get("validation_coverage"),
+                    # Lead days this model forecast in the latest run (per-lead-day choice).
+                    "serves_lead_days": sorted(d for d in (r["lead_days"] or []) if d > 0),
                 }
                 for r in installed
             ],

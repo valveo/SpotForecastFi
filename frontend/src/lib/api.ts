@@ -154,6 +154,10 @@ export interface ModelInfo {
   metrics: Record<string, unknown>;
   active: boolean;
   installed_at: string;
+  name: string | null;
+  accepted_offsets: number[] | null;
+  validation_coverage: Record<string, number> | null;
+  serves_lead_days: number[];
 }
 
 export interface Status {

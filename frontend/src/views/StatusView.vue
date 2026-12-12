@@ -87,6 +87,7 @@ const health = computed(() => data.value?.health ?? null);
                 <tr>
                   <th>{{ t("status.model") }}</th>
                   <th>{{ t("status.origin") }}</th>
+                  <th>{{ t("status.servesDays") }}</th>
                   <th>{{ t("status.trainedUntil") }}</th>
                   <th>{{ t("status.installed") }}</th>
                 </tr>
@@ -94,10 +95,12 @@ const health = computed(() => data.value?.health ?? null);
               <tbody>
                 <tr v-for="m in data.status.models" :key="m.version">
                   <td>
-                    {{ m.version }} <span class="muted small">{{ m.model_type }}</span>
+                    {{ m.name ?? m.version }} <span class="muted small">{{ m.model_type }}</span>
+                    <div v-if="m.name" class="muted small">{{ m.version }}</div>
                     <div v-if="m.active"><StateBadge state="ok" :label="t('status.active')" /></div>
                   </td>
                   <td>{{ m.origin }}</td>
+                  <td>{{ m.serves_lead_days.length ? m.serves_lead_days.map((d) => `D+${d}`).join(", ") : "–" }}</td>
                   <td>{{ dateTime(m.training_cutoff) }}</td>
                   <td>{{ dateTime(m.installed_at) }}</td>
                 </tr>
