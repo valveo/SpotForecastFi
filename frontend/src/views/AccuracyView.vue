@@ -130,8 +130,8 @@ const dailyOption = computed(() => {
           :value="num(lead1?.mae ?? null)"
           :unit="unit"
         >
-          <div v-if="lead1 && versusNaive(lead1.mae, lead1.naive_mae)" class="small" :class="versusNaive(lead1.mae, lead1.naive_mae)?.good ? 'good' : 'bad'">
-            {{ versusNaive(lead1.mae, lead1.naive_mae)?.text }}
+          <div v-if="lead1 && versusNaive(lead1.paired_mae ?? lead1.mae, lead1.naive_mae)" class="small" :class="versusNaive(lead1.paired_mae ?? lead1.mae, lead1.naive_mae)?.good ? 'good' : 'bad'">
+            {{ versusNaive(lead1.paired_mae ?? lead1.mae, lead1.naive_mae)?.text }}
           </div>
         </StatTile>
         <StatTile :label="t('acc.coverage')" :value="pct(lead1?.p10_p90_coverage ?? null)" :sub="t('acc.coverageHint')" />

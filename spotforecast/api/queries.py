@@ -29,7 +29,8 @@ def latest_forecast(conn: Connection, start: datetime, end: datetime) -> list[di
             FROM price_forecasts f
             JOIN model_versions m ON m.version = f.model_version
             WHERE f.valid_from >= :start AND f.valid_from < :end
-            ORDER BY f.valid_from, f.issued_at DESC, m.active DESC
+            ORDER BY f.valid_from, f.issued_at DESC, (f.status = 'ok') DESC, m.active DESC,
+                     f.model_version
             """
         ),
         {"start": start, "end": end},
@@ -81,7 +82,7 @@ def hourly_actuals(conn: Connection, area: str, start: datetime, end: datetime) 
 _LEAD_FORECASTS = text(
     """
     WITH f AS (
-        SELECT f.valid_from, f.p10, f.p50, f.p90, f.issued_at, f.model_version, m.active,
+        SELECT f.valid_from, f.p10, f.p50, f.p90, f.issued_at, f.model_version, f.status, m.active,
                CAST(f.valid_from AT TIME ZONE 'Europe/Helsinki' AS date) AS day
         FROM price_forecasts f
         JOIN model_versions m ON m.version = f.model_version
@@ -98,7 +99,7 @@ _LEAD_FORECASTS = text(
            lead_days, valid_from, p10, p50, p90, issued_at, model_version
     FROM cut
     WHERE issued_at < decision_time AND issued_at >= decision_time - interval '1 day'
-    ORDER BY lead_days, valid_from, issued_at DESC, active DESC
+    ORDER BY lead_days, valid_from, issued_at DESC, (status = 'ok') DESC, active DESC, model_version
     """
 )
 

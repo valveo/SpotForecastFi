@@ -57,6 +57,18 @@ def test_negative_spot_is_kept_and_vat_on_negative_is_a_setting():
     assert p.breakdown(2.0, 0.0, 25.5, vat_on_negative=False)["total_gross"] == pytest.approx(2.51)
 
 
+def test_vat_on_negative_looks_at_the_total_not_the_spot_component():
+    p = profile(margin_snt_kwh=0.5, electricity_tax_snt_kwh=2.0, transfer_default_snt_kwh=0.0)
+    # Spot is negative but the total with margin, transfer and tax is positive: VAT is due either way.
+    for setting in (True, False):
+        b = p.breakdown(-1.0, 3.0, 25.5, vat_on_negative=setting)
+        assert b["total_net"] == pytest.approx(4.5)
+        assert b["vat"] == pytest.approx(4.5 * 0.255)
+    # Only a negative total is affected by the setting.
+    neg = p.breakdown(-10.0, 3.0, 25.5, vat_on_negative=False)
+    assert neg["total_net"] == pytest.approx(-4.5) and neg["vat"] == 0.0
+
+
 def test_missing_values_are_not_zero():
     p = Profile(1, 1, TariffInput(margin_snt_kwh=0.0, vat_rate=25.5), EPOCH)
     assert not p.complete

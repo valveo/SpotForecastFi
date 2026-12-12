@@ -54,6 +54,38 @@ def test_summarise_leads_naive_and_cheapest():
     assert len(out["hourly"]) == 24 and out["hourly"][0]["actual"] == 0.0 and out["hourly"][0]["p50"] == 1.0
 
 
+def test_summarise_pairs_naive_hours_and_counts_ties_at_the_cutoff():
+    day_start = datetime(2026, 12, 8, 22, tzinfo=UTC)
+    day = _hours(day_start, 24)
+    # Only the second half of the day has a week-old price for the naive reference.
+    week_before = [{"valid_from": h - timedelta(days=7), "price_eur_mwh": 50.0} for h in day[12:]]
+    # Hours 0-3 all cost 10 €/MWh: a four-way tie at the 3-hour cutoff.
+    actual = week_before + [
+        {"valid_from": h, "price_eur_mwh": 10.0 if i < 4 else 50.0 + i} for i, h in enumerate(day)
+    ]
+    # The forecast picks hours 1-3; they are as cheap as the cheapest 3, whichever tie wins.
+    forecasts = [
+        {
+            "lead_days": 1,
+            "valid_from": h,
+            "p10": None,
+            "p50": (0.0 if 1 <= i <= 3 else 100.0) + (0.0 if i < 12 else 1000.0),
+            "p90": None,
+            "issued_at": day_start - timedelta(days=1),
+            "model_version": "m1",
+        }
+        for i, h in enumerate(day)
+    ]
+    out = accuracy.summarise(actual, forecasts, day_start, cheapest_hours=3)
+    (l1,) = out["leads"]
+    assert l1["paired_hours"] == 12
+    second_half = [abs(1000.0 + 100.0 - (50.0 + i)) / 10 for i in range(12, 24)]
+    assert l1["paired_mae"] == pytest.approx(sum(second_half) / 12, abs=1e-3)
+    assert l1["mae"] != l1["paired_mae"]
+    assert out["cheapest"]["hit_rate"] == pytest.approx(1.0)
+    assert out["cheapest"]["mean_regret"] == pytest.approx(0.0)
+
+
 def test_summarise_skips_incomplete_days_and_handles_dst():
     # 2026-10-25 is 25 hours long in Finland; 24 forecast hours are not a complete day.
     day_start = datetime(2026, 10, 24, 21, tzinfo=UTC)
