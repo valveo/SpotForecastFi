@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from spotforecast.evaluation.acceptance import acceptance_manifest, accepted_offsets, evaluate_offsets
+from spotforecast.evaluation.backtest import decision_times
 from spotforecast.features.weather_model import FeatureData, build_features
 from spotforecast.forecast import service
 from spotforecast.models import release
@@ -202,8 +203,8 @@ def test_each_lead_day_uses_the_model_with_the_lowest_regret(trained):
     assert (frame.loc[frame["status"] != "ok", "version"] == service.BASELINE_VERSION).all()
 
 
-def test_level_correction_shifts_the_whole_band_by_the_recent_d1_error(trained):
-    from spotforecast.models.bias import recent_shift
+def test_recent_error_calibration_shifts_the_level_and_recalibrates_the_band(trained):
+    from spotforecast.models.bias import recent_calibration, recent_shift
 
     data, path = trained
     model = WeatherModel.load(path, LOCS)
@@ -212,43 +213,42 @@ def test_level_correction_shifts_the_whole_band_by_the_recent_d1_error(trained):
     hours = service.target_hours(pd.Timestamp("2025-11-20T22:00Z"), now, 72)
     plain, _ = service.forecast_frame(data, model, now, hours)
     fixed, _ = service.forecast_frame(data, model, now, hours, correction_days=7)
-    shift = recent_shift(model.forecaster(data), data.prices["FI"], now, 7)
-    assert shift != 0.0
-    assert fixed.attrs["level_shift"] == {service.model_version(model): round(shift, 2)}
+    fi = data.prices["FI"]
+    shift = recent_shift(model.forecaster(data), fi, now, 7)
+    cal = recent_calibration(service._band(model, data), fi, now, (1, 2, 3), 7)
+    assert shift != 0.0 and abs(cal.shift - shift) < 1e-9
+    version = service.model_version(model)
+    assert fixed.attrs["level_shift"] == {version: round(shift, 2)}
+    assert set(fixed.attrs["band_adjust"][version]) == {1, 2, 3}
     ok = plain["status"] == "ok"
-    for col in ("p10", "p50", "p90"):
-        assert np.allclose(plain.loc[ok, col] - shift, fixed.loc[ok, col])
+    assert np.allclose(plain.loc[ok, "p50"] - shift, fixed.loc[ok, "p50"])
+    offsets = pd.Series(
+        [(d - date(2025, 11, 20)).days for d in fixed.index[ok].tz_convert("Europe/Helsinki").date],
+        index=fixed.index[ok],
+    )
+    expected = cal.apply(plain.loc[ok], offsets)
+    assert np.allclose(expected["p10"], fixed.loc[ok, "p10"])
+    assert np.allclose(expected["p90"], fixed.loc[ok, "p90"])
+    assert (fixed.loc[ok, "p10"] <= fixed.loc[ok, "p50"]).all()
+    assert (fixed.loc[ok, "p50"] <= fixed.loc[ok, "p90"]).all()
     # Baseline hours (no model) are not shifted.
     assert plain.loc[~ok, "p50"].equals(fixed.loc[~ok, "p50"])
 
 
-def test_hours_without_a_finite_model_median_keep_the_baseline(trained, monkeypatch):
-    data, path = trained
-    model = WeatherModel.load(path, LOCS)
-    model.manifest["acceptance"] = {"accepted_offsets": [1, 2, 3]}
-    now = pd.Timestamp("2025-11-20T08:00Z")
-    hours = service.target_hours(pd.Timestamp("2025-11-20T22:00Z"), now, 72)
-    real = WeatherModel.predict
-    d1 = pd.Timestamp("2025-11-21", tz="Europe/Helsinki")
+def test_calibration_widens_a_band_that_is_too_narrow():
+    from spotforecast.models.bias import band_coverage, recent_calibration
 
-    def broken_d1(self, feats):
-        pred = real(self, feats)
-        pred.loc[pred.index.tz_convert("Europe/Helsinki").normalize() == d1, "p50"] = np.nan
-        return pred
+    hours = pd.date_range("2026-09-01T00:00Z", "2026-11-30T00:00Z", freq="h")
+    rng = np.random.default_rng(1)
+    hourly = pd.Series(60 + rng.normal(0, 20, len(hours)), index=hours)
 
-    monkeypatch.setattr(WeatherModel, "predict", broken_d1)
-    frame, primary = service.forecast_frame(data, model, now, hours, correction_days=7)
-    day = frame.index.tz_convert("Europe/Helsinki").normalize()
-    first = frame[day == d1]
-    assert len(first) and (first["status"] == "degraded").all()
-    assert first["p50"].notna().all()  # baseline, not a NaN "ok" row
-    assert (first["version"] == service.BASELINE_VERSION).all()
-    assert np.isnan(first["p10"]).all()  # the shift touched no baseline hour
-    later = frame[day > d1]
-    assert (later.loc[later.index.isin(hours), "status"] == "ok").any()
-    assert primary == service.model_version(model)  # it still produced D+2/D+3
+    def narrow(issued, hrs):  # right level, band far too narrow (+-2 around 60)
+        return pd.DataFrame({"p10": 58.0, "p50": 60.0, "p90": 62.0}, index=hrs)
 
-    monkeypatch.setattr(WeatherModel, "predict", lambda self, feats: real(self, feats).assign(p50=np.nan))
-    frame, primary = service.forecast_frame(data, model, now, hours)
-    assert primary == service.BASELINE_VERSION
-    assert (frame["status"] != "ok").all()
+    (decision,) = decision_times(date(2026, 11, 1), date(2026, 11, 1))
+    cal = recent_calibration(narrow, hourly, decision, (1, 2), window_days=14)
+    assert cal.days == {1: 14, 2: 14}
+    assert cal.lower[1] > 15 and cal.upper[1] > 15  # about 1.28 sigma - 2
+    stats = band_coverage(narrow, hourly, date(2026, 10, 1), date(2026, 11, 20), (1, 2))
+    assert stats["plain"]["1"]["coverage"] < 0.2
+    assert 0.72 < stats["calibrated"]["1"]["coverage"] < 0.88

@@ -255,6 +255,26 @@ def cmd_train(args: argparse.Namespace) -> int:
     }
     print(f"\n== weather-debiased ({WINDOW_DAYS}-day D+1 level correction, diagnostic) ==")
     print(summary.round(3).to_string())
+    # The forecaster also recalibrates the P10-P90 band from recent errors; show its
+    # coverage on the locked test period next to the model's own band.
+    from spotforecast.features.weather_model import build_features
+    from spotforecast.models.bias import band_coverage
+
+    def band(issued, hours):
+        return model.predict(build_features(data, issued, hours))
+
+    bands = band_coverage(band, hourly, test_first, args.until, OFFSETS)
+    model.manifest["metrics"]["variants"]["band"] = bands | {"window_days": WINDOW_DAYS}
+    print(f"\n== P10-P90 coverage (target 0.80), own band vs {WINDOW_DAYS}-day recalibrated ==")
+    print(
+        pd.DataFrame(
+            {
+                (name, col): {o: v[col] for o, v in per.items()}
+                for name, per in bands.items()
+                for col in ("coverage", "width_eur_mwh")
+            }
+        ).to_string()
+    )
     from spotforecast.evaluation.acceptance import acceptance_manifest, full_report
 
     model.manifest["acceptance"] = acceptance_manifest(model.manifest["metrics"])
