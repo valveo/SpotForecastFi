@@ -221,7 +221,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         "UTC"
     )
     weather_meta = {"model": settings.weather_model, "variables": list(settings.weather_variables)}
-    model = train(rows, locations, valid_from, weather_meta)
+    model = train(rows, locations, valid_from, weather_meta, target=args.target)
 
     raw = load_prices(engine, "FI")
     hourly = data.prices["FI"]
@@ -478,6 +478,13 @@ def main(argv: list[str] | None = None) -> int:
     p_train.add_argument("--test-days", type=int, default=90)
     p_train.add_argument("--valid-days", type=int, default=60)
     p_train.add_argument("--out", help="model directory, default /data/models/local-<time>")
+    p_train.add_argument(
+        "--target",
+        choices=["level", "residual"],
+        default="level",
+        help="level: the price itself; residual: its deviation from the 4-week median of the same "
+        "hour (robust to level shifts between training and use)",
+    )
     p_train.set_defaults(func=cmd_train)
     p_package = sub.add_parser("package-model", help="make a release archive of a trained model")
     p_package.add_argument("model_dir")

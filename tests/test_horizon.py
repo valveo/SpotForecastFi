@@ -127,3 +127,26 @@ def test_forecaster_extends_to_accepted_lead_days(trained):
     d3 = only12[only12.index.tz_convert("Europe/Helsinki").date == date(2025, 11, 23)]
     assert len(d3) and (d3["status"] == "degraded").all()  # within 72 h: baseline fallback
     assert np.isnan(d3["p10"]).all()
+
+
+def test_residual_target_corrects_a_level_shift():
+    """Training at one price level, testing 40 €/MWh higher: the residual model keeps up."""
+    prices, weather = synthetic(days=220)
+    shifted = {a: s.where(s.index < pd.Timestamp("2025-11-01T00:00Z"), s + 40) for a, s in prices.items()}
+    data = FeatureData(prices=shifted, weather=weather, locations=LOCS)
+    rows = training_rows(data, date(2025, 7, 1), date(2025, 10, 20))
+    valid_from = pd.Timestamp("2025-09-20T00:00Z")
+    level = train(rows, LOCS, valid_from, {}, max_rounds=200)
+    resid = train(rows, LOCS, valid_from, {}, max_rounds=200, target="residual")
+    assert resid.manifest["target"] == "residual" and level.manifest["target"] == "level"
+    bias = {}
+    for name, m in (("level", level), ("residual", resid)):
+        errs = []
+        for day in range(5):
+            decision = pd.Timestamp("2025-12-05T08:00Z") + pd.Timedelta(days=day)
+            hours = day_hours(decision.date() + pd.Timedelta(days=2))
+            p = m.predict(build_features(data, decision, hours))["p50"]
+            errs.append((p - shifted["FI"].reindex(hours)).mean())
+        bias[name] = float(np.mean(errs))
+    assert bias["level"] < -20  # stuck at the old level
+    assert abs(bias["residual"]) < 10, bias

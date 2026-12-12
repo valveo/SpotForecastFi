@@ -88,6 +88,25 @@ def training_rows(
     return rows[rows["target"].notna()]
 
 
+TARGETS = ("level", "residual")
+
+
+def level_base(feats: pd.DataFrame) -> pd.Series:
+    """Recent price level a residual model predicts the deviation from (all known at decision time):
+    the 4-week median of the same hour, else the same hour last week, else yesterday's mean."""
+    return feats["fi_median_4w"].fillna(feats["fi_same_hour_last_week"]).fillna(feats["fi_last_day_mean"])
+
+
+def relative_prices(feats: pd.DataFrame, base: np.ndarray) -> pd.DataFrame:
+    """Price features minus the level base, so a residual model is level-invariant too:
+    otherwise a price level outside the training range still pulls the residual."""
+    out = feats.copy()
+    for col in out.columns:
+        if col.startswith("fi_") or col.endswith("_last_day_mean"):
+            out[col] = out[col].to_numpy(dtype=float) - base
+    return out
+
+
 def has_weather(feats: pd.DataFrame) -> pd.Series:
     """Rows whose weather features are present (a run covers the hour)."""
     return feats["temp_mean"].notna() & feats["wind100_mean"].notna()
@@ -107,14 +126,19 @@ class WeatherModel:
         """P10/P50/P90 per row; rows without weather are NaN (never guessed)."""
         if list(feats.columns) != self.features:
             raise ModelError("feature columns do not match the model's schema")
-        x = feats.to_numpy(dtype=float)
-        p50 = self.booster.predict(x)
+        if self.manifest.get("target", "level") == "residual":
+            base = level_base(feats).to_numpy(dtype=float)
+            x = relative_prices(feats, base).to_numpy(dtype=float)
+        else:
+            base = np.zeros(len(feats))
+            x = feats.to_numpy(dtype=float)
+        p50 = self.booster.predict(x) + base
         offsets = feats["day_offset"].astype(int).astype(str)
         if self.quantiles:
             shift = self.manifest.get("conformal", {})
             q = offsets.map(lambda o: shift.get(o, 0.0)).to_numpy(dtype=float)
-            lo = self.quantiles["p10"].predict(x) - q
-            hi = self.quantiles["p90"].predict(x) + q
+            lo = self.quantiles["p10"].predict(x) + base - q
+            hi = self.quantiles["p90"].predict(x) + base + q
         else:
             band = self.manifest.get("band", {})
             lo = p50 + offsets.map(lambda o: band.get(o, {}).get("p10", np.nan)).to_numpy(dtype=float)
@@ -195,12 +219,23 @@ def train(
     weather_meta: dict,
     half_life_days: float = 365.0,
     max_rounds: int = 2000,
+    target: str = "level",
 ) -> WeatherModel:
     """Train on rows with decision_time < valid_from; early stopping and the band on the rest.
 
     Give only training + validation rows here; keep the locked test period out.
     """
     names = feature_names(locations)
+    if target not in TARGETS:
+        raise ModelError(f"unknown target {target!r}, use one of {TARGETS}")
+    if target == "residual":
+        # Learn the deviation from the recent price level, so a level shift between
+        # training and use (season, fuel prices) does not become a forecast bias.
+        base = level_base(rows).to_numpy(dtype=float)
+        keep = ~np.isnan(base)
+        rows = rows[keep].copy()
+        rows["target"] = rows["target"].to_numpy(dtype=float) - base[keep]
+        rows[names] = relative_prices(rows[names], base[keep])
     train_rows = rows[rows["decision_time"] < valid_from]
     val_rows = rows[rows["decision_time"] >= valid_from]
     if len(train_rows) < 500 or len(val_rows) < 100:
@@ -242,6 +277,7 @@ def train(
     manifest = {
         "schema": MANIFEST_SCHEMA,
         "model_type": "lightgbm-quantile",
+        "target": target,
         "feature_schema": FEATURE_SCHEMA,
         "features": names,
         "weather": weather_meta,

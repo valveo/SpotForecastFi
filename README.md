@@ -212,6 +212,12 @@ docker compose --profile trainer run --rm trainer backtest --since 2026-09-01 --
   --models weather:/data/models/<dir> last-week median-4w
 ```
 
+`--target residual` trains on the deviation from the 4-week median of the same hour
+(with the price features also taken relative to it) instead of the price itself, so a
+shift in the price level between training and use (season, fuel prices, a gap in the
+training data) does not turn into a constant forecast bias. Compare both on the same
+locked test before choosing.
+
 The last 90 days are the locked test, the 60 days before them the validation period
 (early stopping, and calibrating P10..P90 per lead day so that about 80 % of prices fall
 inside). The models are saved in LightGBM's text format plus a JSON manifest with the feature list and a SHA-256 checksum; loading
