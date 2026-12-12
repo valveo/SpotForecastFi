@@ -28,7 +28,7 @@ from spotforecast.evaluation.acceptance import accepted_offsets
 from spotforecast.evaluation.data import load_feature_data
 from spotforecast.features.weather_model import FeatureData, build_features
 from spotforecast.models.baselines import median_4_weeks, same_hour_last_week
-from spotforecast.models.bias import recent_shift
+from spotforecast.models.bias import recent_calibration
 from spotforecast.models.release import RELEASE_DIR_PREFIX, RELEASE_INFO, release_dirs
 from spotforecast.models.weather_model import MANIFEST_FILE, ModelError, WeatherModel, has_weather
 from spotforecast.timeutil import HELSINKI
@@ -188,6 +188,15 @@ def extended_hours(hours: pd.DatetimeIndex, now: pd.Timestamp, offsets: set[int]
     return hours.append(more)
 
 
+def _band(model: WeatherModel, data: FeatureData):
+    """(issued, hours) -> the model's P10/P50/P90 as it would have been at `issued`."""
+
+    def band(issued: pd.Timestamp, hours: pd.DatetimeIndex) -> pd.DataFrame:
+        return model.predict(build_features(data, issued, hours))
+
+    return band
+
+
 def forecast_frame(
     data: FeatureData,
     model: WeatherModel | dict[int, WeatherModel] | None,
@@ -213,6 +222,7 @@ def forecast_frame(
     )
     primary = BASELINE_VERSION
     shifts: dict[str, float] = {}
+    bands: dict[str, dict[int, tuple[float, float]]] = {}
     if by_offset:
         all_hours = extended_hours(hours, now, set(by_offset))
         feats = build_features(data, now, all_hours)
@@ -234,10 +244,17 @@ def forecast_frame(
             if not len(usable):
                 continue
             pred = pred.loc[usable]
-            shift = recent_shift(m.forecaster(data), fi, now, correction_days) if correction_days else 0.0
-            shifts[model_version(m)] = round(shift, 2)
+            if correction_days:
+                cal = recent_calibration(
+                    _band(m, data), fi, now, tuple(sorted(model_offsets(m) - {0})), correction_days
+                )
+                pred = cal.apply(pred, offsets.loc[pred.index])
+                shifts[model_version(m)] = round(cal.shift, 2)
+                bands[model_version(m)] = {
+                    o: (round(cal.lower[o], 1), round(cal.upper[o], 1)) for o in sorted(cal.lower)
+                }
             for col in ("p10", "p50", "p90"):
-                out.loc[pred.index, col] = pred[col] - shift
+                out.loc[pred.index, col] = pred[col]
             out.loc[pred.index, "status"] = "ok"
             out.loc[pred.index, "version"] = model_version(m)
             predicted = predicted.union(pred.index)
@@ -258,6 +275,7 @@ def forecast_frame(
     out.loc[out["p50"].isna(), "status"] = "unavailable"
     out.loc[out["status"] != "ok", "version"] = BASELINE_VERSION
     out.attrs["level_shift"] = shifts
+    out.attrs["band_adjust"] = bands
     return out, primary
 
 
@@ -317,7 +335,7 @@ def run_once(engine: Engine, settings: ForecasterSettings, now: datetime | None 
         settings.weather_model,
         prices_since=now_ts - pd.Timedelta(days=60),
         # The level correction re-forecasts the last days, so it needs their weather runs.
-        weather_since=now_ts - pd.Timedelta(days=3 + settings.level_correction_days + 1),
+        weather_since=now_ts - pd.Timedelta(days=3 + settings.level_correction_days + MAX_OFFSET + 1),
     )
     with engine.connect() as conn:
         confirmed_until = conn.execute(
@@ -332,6 +350,7 @@ def run_once(engine: Engine, settings: ForecasterSettings, now: datetime | None 
     frame, version = forecast_frame(data, by_offset, now_ts, hours, settings.level_correction_days)
     if frame.attrs.get("level_shift"):
         log.info("level correction (EUR/MWh subtracted) by model: %s", frame.attrs["level_shift"])
+        log.info("band calibration (P10 down, P90 up per lead day) by model: %s", frame.attrs["band_adjust"])
     models = {model_version(m): m for m in by_offset.values()}
     with engine.begin() as conn:
         # Rows of other lead-day models and the baseline first; the primary model last,

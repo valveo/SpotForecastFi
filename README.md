@@ -304,6 +304,14 @@ forecasts never feed back. On the 2026 autumn test period this cut the bias from
 1 EUR/MWh. `train` reports this variant under `metrics.variants`. Set
 `LEVEL_CORRECTION_DAYS=0` to turn it off.
 
+The P10–P90 band is recalibrated from the same window. For each lead day, the model's
+own band on the recent known days, re-forecast as it would have been issued that many
+days earlier, is widened or narrowed so that about 10 % of hours fall below P10 and
+10 % above P90 (asymmetric split-conformal). A band calibrated once on the training
+validation period does not follow a change in price volatility; this does. `train`
+prints and stores the band's coverage on the locked test period, with and without the
+recalibration (`metrics.variants.band`). `LEVEL_CORRECTION_DAYS=0` turns this off as well.
+
 The web UI (Finnish or English, following the browser; switch at the top right) has five views:
 
 - **Prices**: confirmed prices and the 72 h forecast with its P10–P90 range, the price now,
