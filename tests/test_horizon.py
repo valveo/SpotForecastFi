@@ -200,3 +200,23 @@ def test_each_lead_day_uses_the_model_with_the_lowest_regret(trained):
     assert (frame.loc[local_day == date(2025, 11, 21), "version"] == service.model_version(a)).all()
     assert (frame.loc[local_day == date(2025, 11, 24), "version"] == service.model_version(b)).all()
     assert (frame.loc[frame["status"] != "ok", "version"] == service.BASELINE_VERSION).all()
+
+
+def test_level_correction_shifts_the_whole_band_by_the_recent_d1_error(trained):
+    from spotforecast.models.bias import recent_shift
+
+    data, path = trained
+    model = WeatherModel.load(path, LOCS)
+    model.manifest["acceptance"] = {"accepted_offsets": [1, 2, 3]}
+    now = pd.Timestamp("2025-11-20T08:00Z")
+    hours = service.target_hours(pd.Timestamp("2025-11-20T22:00Z"), now, 72)
+    plain, _ = service.forecast_frame(data, model, now, hours)
+    fixed, _ = service.forecast_frame(data, model, now, hours, correction_days=7)
+    shift = recent_shift(model.forecaster(data), data.prices["FI"], now, 7)
+    assert shift != 0.0
+    assert fixed.attrs["level_shift"] == {service.model_version(model): round(shift, 2)}
+    ok = plain["status"] == "ok"
+    for col in ("p10", "p50", "p90"):
+        assert np.allclose(plain.loc[ok, col] - shift, fixed.loc[ok, col])
+    # Baseline hours (no model) are not shifted.
+    assert plain.loc[~ok, "p50"].equals(fixed.loc[~ok, "p50"])

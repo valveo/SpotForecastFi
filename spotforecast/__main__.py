@@ -392,6 +392,7 @@ def _forecaster_settings():
         model_dir=Path(pinned) if pinned else None,
         locations=tuple(loc.name for loc in collector.weather_locations),
         weather_model=collector.weather_model,
+        level_correction_days=int(os.environ.get("LEVEL_CORRECTION_DAYS", "14") or 0),
     )
 
 
