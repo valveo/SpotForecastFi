@@ -234,3 +234,25 @@ def test_prune_keeps_newest(tmp_path):
     assert [p.name for p in release.release_dirs(models)] == [
         f"{release.RELEASE_DIR_PREFIX}{n}" for n in (3, 1, 2)
     ]
+
+
+def test_extract_refuses_too_many_members(model_dir, tmp_path, monkeypatch):
+    monkeypatch.setattr(release, "MAX_ARCHIVE_MEMBERS", 1)
+    with pytest.raises(ReleaseError, match="too many"):
+        release.extract(tar_with(tmp_path / "m.tar.gz", members_of(model_dir)), tmp_path / "out")
+
+
+def test_extract_enforces_total_size(model_dir, tmp_path, monkeypatch):
+    monkeypatch.setattr(release, "MAX_ARCHIVE_BYTES", 10)
+    with pytest.raises(ReleaseError, match="too large"):
+        release.extract(tar_with(tmp_path / "s.tar.gz", members_of(model_dir)), tmp_path / "out")
+
+
+def test_install_uses_a_private_staging_dir(archive, tmp_path):
+    models = tmp_path / "models"
+    stale = models / f".staging-{release.RELEASE_DIR_PREFIX}{archive.name.removesuffix(release.ASSET_SUFFIX)}"
+    stale.mkdir(parents=True)
+    (stale / "other-installer.txt").write_text("busy")  # another installer's files stay untouched
+    release.install(archive, models, {"tag": "v1", "published_at": "2026-01-01T00:00:00Z"})
+    assert (stale / "other-installer.txt").exists()
+    assert [p.name for p in models.iterdir() if p.name.startswith(".staging-") and p != stale] == []

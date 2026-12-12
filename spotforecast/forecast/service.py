@@ -220,11 +220,20 @@ def forecast_frame(
         covered = has_weather(feats)
         out = out.reindex(all_hours)
         predicted = pd.Index([])
+        produced: dict[int, pd.Series] = {}
         for m in {id(m): m for m in by_offset.values()}.values():
             mine = covered & offsets.isin([o for o, x in by_offset.items() if x is m])
             if not mine.any():
                 continue
             pred = m.predict(feats[mine])
+            # A non-finite median is not a forecast: those hours keep the baseline.
+            usable = pred.index[np.isfinite(pred["p50"].to_numpy(dtype=float))]
+            if len(usable) < len(pred):
+                missing = len(pred) - len(usable)
+                log.warning("%s gave no usable median for %d hours", model_version(m), missing)
+            if not len(usable):
+                continue
+            pred = pred.loc[usable]
             shift = recent_shift(m.forecaster(data), fi, now, correction_days) if correction_days else 0.0
             shifts[model_version(m)] = round(shift, 2)
             for col in ("p10", "p50", "p90"):
@@ -232,9 +241,16 @@ def forecast_frame(
             out.loc[pred.index, "status"] = "ok"
             out.loc[pred.index, "version"] = model_version(m)
             predicted = predicted.union(pred.index)
+            produced[id(m)] = offsets.loc[pred.index]
         if len(predicted):
-            first = by_offset.get(1) or by_offset[min(by_offset)]
-            primary = model_version(first)
+            # The primary version is the model that actually produced the earliest lead day
+            # (D+1 when it is there), not just the one assigned to it.
+            primary = model_version(
+                min(
+                    (m for m in by_offset.values() if id(m) in produced),
+                    key=lambda m: (int(produced[id(m)].min()), model_version(m)),
+                )
+            )
         else:
             log.warning("no weather run covers the horizon; using the baseline")
         # Beyond the baseline horizon only model hours are kept.

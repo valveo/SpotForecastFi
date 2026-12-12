@@ -212,6 +212,17 @@ class WeatherModel:
         return cls(booster, manifest, quantiles)
 
 
+def conformal_shift(scores: np.ndarray, coverage: float) -> float:
+    """The split-conformal quantile: the ceil((n+1)*coverage)-th smallest score.
+
+    An actual order statistic, not an interpolated quantile, so the finite-sample
+    guarantee holds; when n is too small for that rank the largest score is used.
+    """
+    ordered = np.sort(np.asarray(scores, dtype=float))
+    rank = min(len(ordered), int(np.ceil((len(ordered) + 1) * coverage)))
+    return float(ordered[rank - 1])
+
+
 def train(
     rows: pd.DataFrame,
     locations: tuple[str, ...],
@@ -269,8 +280,7 @@ def train(
         n = int(sel.sum())
         if n < 24:
             continue
-        level = min(1.0, np.ceil((n + 1) * TARGET_COVERAGE) / n)
-        q = float(np.quantile(score[sel], level))
+        q = conformal_shift(score[sel], TARGET_COVERAGE)
         conformal[str(offset)] = q
         inside = (y_val[sel] >= lo[sel] - q) & (y_val[sel] <= hi[sel] + q)
         coverage[str(offset)] = round(float(inside.mean()), 4)

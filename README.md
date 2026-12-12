@@ -5,6 +5,8 @@ zone, built mainly for steering consumption (hot water, EV charging, heating): t
 to find the cheap and expensive periods ahead, not to hit every price exactly.
 Project plan: [PLAN.md](PLAN.md).
 
+The screenshots below use synthetic data.
+
 ![Prices view: confirmed prices, the hourly forecast for days 1-3 with its P10-P90 range, days 4-5 as 8-hour means and the cheapest 3-hour period](docs/screenshots/prices.png)
 
 <details>
@@ -24,8 +26,6 @@ Fingrid wind, solar and consumption, net load and nuclear outages:
 ![Production view: wind, solar and consumption forecasts, net load and power plant outages](docs/screenshots/production.png)
 
 </details>
-
-The screenshots use synthetic data.
 
 ## Status
 
@@ -72,14 +72,16 @@ sooner Fingrid's forecasts can be used as model features.
 You need Docker with Docker Compose and your own API credentials:
 
 - Fingrid API key: register at https://data.fingrid.fi/instructions.
-- ENTSO-E security token: register at https://transparency.entsoe.eu/ and request
-  "Restful API access" by email to transparency@entsoe.eu. This can take a few days; the
-  collector runs without it and skips prices until the token is set.
+- ENTSO-E security token (optional for prices, needed for outages): register at
+  https://transparency.entsoe.eu/ and request "Restful API access" by email to
+  transparency@entsoe.eu. This can take a few days. Without it FI/EE day-ahead prices
+  come from Elering (on by default), and power plant outages are not fetched.
+- `ADMIN_TOKEN` is optional for viewing; it is needed only to change settings in the UI.
 
 ```sh
 git clone https://github.com/valveo/SpotForecastFi.git
 cd SpotForecastFi
-cp .env.example .env        # set FINGRID_API_KEY, ENTSOE_API_TOKEN, POSTGRES_PASSWORD, API_DB_PASSWORD, ADMIN_TOKEN
+cp .env.example .env        # set FINGRID_API_KEY, POSTGRES_PASSWORD, API_DB_PASSWORD; optional ENTSOE_API_TOKEN, ADMIN_TOKEN
 docker compose up -d --build   # builds from source; see "Image versions" for prebuilt images
 docker compose logs -f collector
 ```
@@ -89,14 +91,18 @@ Then open http://127.0.0.1:8000/ for the web UI (API docs at `/docs`). The API l
 Assistant, a phone), set `API_BIND=0.0.0.0` in `.env` and run `docker compose up -d`
 again. The API has no login for reading, so do not expose it to the internet without a
 reverse proxy that adds one. `ADMIN_TOKEN` is needed to save settings in the UI (price
-profile, VAT table, time zone); without it they are read-only.
+profile, VAT table, time zone); without it they are read-only. Plain HTTP sends that token
+in clear text, so on a LAN too, allow inbound access only from trusted clients and change
+settings over HTTPS (a reverse proxy such as Caddy or Traefik) or from the host itself.
 
 Forecasts start once there is a model and some data: `model-updater` installs the newest
 signed release model, and until then (or without weather data) the forecaster shows the
 four-week median baseline, marked `degraded`. No public model has been released yet (it
 waits for enough ENTSO-E and weather history), so for now train your own (see
-WeatherModel below) or use the baseline. Fetch the price and weather history (below)
-for the baselines, backtests and your own training.
+WeatherModel below) or use the baseline. A fresh installation shows confirmed prices
+right away, but the baseline needs at least a week of price history (four weeks for the
+full median) before it can forecast anything: run the [price backfill](#price-and-consumption-history) first. The
+weather history is needed for backtests and your own training.
 
 Check the state:
 
@@ -303,7 +309,8 @@ The web UI (Finnish or English, following the browser; switch at the top right) 
 - **Prices**: confirmed prices and the 72 h forecast with its P10–P90 range, the price now,
   the cheapest 1–6 h periods and an hourly table; spot or total price, spot with or
   without VAT. Days 1–3 are shown hourly and days 4–5 as night (00–08), day (08–16)
-  and evening (16–24) means with their P10–P90 range, in the site time zone. A lead day the
+  and evening (16–24) means, in the site time zone; their range is the mean of the hourly
+  P10 and P90 values, not a calibrated interval for the block mean. A lead day the
   model was not accepted for, or a block the weather run does not fully cover, is left out.
 - **Accuracy**: how the forecasts made before the day-ahead auction did against the
   confirmed prices: mean error 1–3 days ahead next to a naive guess (the same hour a week
@@ -380,6 +387,9 @@ electricity: 24 % until 30.11.2022, 10 % 1.12.2022-30.4.2023, 24 % 1.5.2023-31.8
 25.5 % from 1.9.2024. Add a row in **Settings** when the rate changes. By default VAT is
 also applied to negative prices (-2.00 c becomes -2.51 c), as a credit is taxed like a
 charge; turn `vat_on_negative` off if your contract leaves negative hours without VAT.
+The setting looks at the hour's total (spot + margin + transfer + tax), not the spot price
+alone: an hour with a negative spot price but a positive total always pays VAT on the
+total. Check how your own retailer bills negative hours before relying on either choice.
 
 ### Home Assistant
 
@@ -440,11 +450,11 @@ See [.env.example](.env.example) for every setting with its default. The main on
 | Setting | Purpose |
 |---|---|
 | `FINGRID_API_KEY` | Fingrid open data key (archiver and collector) |
-| `ENTSOE_API_TOKEN` | ENTSO-E security token; prices and outages from ENTSO-E are skipped without it |
+| `ENTSOE_API_TOKEN` | ENTSO-E security token; optional for FI/EE prices when Elering is on, required for outages |
 | `ELERING_ENABLED` | FI/EE prices from Elering as a fallback (default `true`) |
 | `OPEN_METEO_API_KEY` | Optional, for the commercial Open-Meteo API |
 | `POSTGRES_PASSWORD`, `API_DB_PASSWORD` | Database owner and the API's read-mostly role |
-| `ADMIN_TOKEN` | Bearer token for saving the price profile, VAT table and settings |
+| `ADMIN_TOKEN` | Bearer token for saving the price profile, VAT table and settings (optional for viewing; use HTTPS) |
 | `API_BIND`, `API_PORT` | Where the API and web UI listen (default `127.0.0.1:8000`) |
 | `SPOTFORECAST_VERSION` | Image tag: `latest`, `edge` or a release such as `0.1` |
 | `MODEL_UPDATES`, `MODEL_PIN`, `MODEL_REPO`, `MODEL_DIR` | Prebuilt model fetching, see above |

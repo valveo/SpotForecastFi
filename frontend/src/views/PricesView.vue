@@ -144,7 +144,7 @@ function tooltip(params: { value: [number, number] }[] | { value: [number, numbe
   const blk = at(blocks.value, tt);
   if (blk) {
     const lines = [`<b>${blockLabel(blk)}</b> · ${t("blocks.tooltip", { n: blk.lead })}`, `${num(blk.mid)} ${unit.value}`];
-    if (blk.low !== null && blk.high !== null) lines.push(`${t("col.range")} ${num(blk.low)}…${num(blk.high)}`);
+    if (blk.low !== null && blk.high !== null) lines.push(`${t("blocks.range")} ${num(blk.low)}…${num(blk.high)}`);
     return lines.join("<br>");
   }
   const p = at(hourly.value, tt);
@@ -399,7 +399,7 @@ const forecastSub = computed(() => {
                   <td v-if="total" class="num"></td>
                   <td v-if="total" class="num"></td>
                   <td class="num">{{ num(b.mid) }}</td>
-                  <td class="num">{{ b.low !== null ? `${num(b.low)}…${num(b.high)}` : "" }}</td>
+                  <td class="num" :title="t('blocks.range')">{{ b.low !== null ? `${num(b.low)}…${num(b.high)}` : "" }}</td>
                   <td><StateBadge state="forecast" /> <span class="muted small">{{ t("blocks.mean") }}</span></td>
                 </tr>
               </tbody>

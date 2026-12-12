@@ -193,7 +193,10 @@ class OpenMeteoClient:
         sleep: Callable[[float], None] = time.sleep,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        self._client = httpx.Client(base_url=base_url, timeout=timeout_s, transport=transport)
+        # The exact endpoint URL, not httpx's base_url, which would add a trailing
+        # slash (".../v1/forecast/"); the same applies to customer endpoints.
+        self._url = base_url
+        self._client = httpx.Client(timeout=timeout_s, transport=transport)
         self._api_key = api_key
         self._max_attempts = max_attempts
         self._backoff_base_s = backoff_base_s
@@ -230,7 +233,7 @@ class OpenMeteoClient:
         query = {**params, "apikey": self._api_key} if self._api_key else params
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = self._client.get("", params=query)
+                response = self._client.get(self._url, params=query)
             except httpx.TransportError as exc:
                 if attempt == self._max_attempts:
                     raise OpenMeteoError(f"network error: {exc.__class__.__name__}") from exc

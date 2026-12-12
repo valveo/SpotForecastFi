@@ -7,7 +7,7 @@ import pytest
 from spotforecast.evaluation.backtest import run_backtest, summarise
 from spotforecast.features.weather_model import FeatureData, build_features, feature_names
 from spotforecast.models.baselines import same_hour_last_week
-from spotforecast.models.weather_model import ModelError, WeatherModel, train, training_rows
+from spotforecast.models.weather_model import ModelError, WeatherModel, conformal_shift, train, training_rows
 from spotforecast.timeutil import day_hours
 
 LOCS = ("pori", "oulu")
@@ -138,3 +138,11 @@ def test_training_rows_skip_published_days(data):
     # D+5: only the hours the 00 UTC run's 120 h still reach (until 00 UTC = 03 local).
     assert len(rows) == 3 * (4 * 24 + 3)
     assert not (rows["decision_time"] + timedelta(0)).isna().any()
+
+
+def test_conformal_shift_is_an_order_statistic():
+    scores = np.arange(1.0, 25.0)  # 24 scores 1..24
+    # ceil(25 * 0.8) = 20 -> the 20th smallest, exactly a score, not an interpolation.
+    assert conformal_shift(scores[::-1], 0.8) == 20.0
+    assert conformal_shift(scores, 0.99) == 24.0  # rank beyond n: the largest score
+    assert conformal_shift(np.array([-3.0, -1.0, -2.0]), 0.5) == -2.0

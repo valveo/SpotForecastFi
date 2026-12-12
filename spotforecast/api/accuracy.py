@@ -76,6 +76,7 @@ def summarise(
     for lead, g in frame.groupby("lead_days"):
         band = g.dropna(subset=["p10", "p90"])
         inside = band["actual"].between(band["p10"], band["p90"]).mean() if len(band) else None
+        # The model is compared with the naive reference on the same hours only.
         naive = g.dropna(subset=["naive"])
         leads.append(
             {
@@ -87,6 +88,8 @@ def summarise(
                 "bias": _round(g["error"].mean()),
                 "p10_p90_coverage": _round(inside),
                 "naive_mae": _round((naive["naive"] - naive["actual"]).abs().mean()) if len(naive) else None,
+                "paired_hours": len(naive),
+                "paired_mae": _round(naive["error"].abs().mean()) if len(naive) else None,
             }
         )
 
@@ -98,10 +101,11 @@ def summarise(
         expected = int((next_midnight - midnight) / pd.Timedelta(hours=1))  # 23 or 25 on DST days
         entry = {"date": day.isoformat(), "hours": len(g), "mae": _round(g["error"].abs().mean())}
         if len(g) == expected and len(g) >= cheapest_hours:
-            chosen = g.nsmallest(cheapest_hours, "p50")
-            best = g.nsmallest(cheapest_hours, "actual")
-            regret = chosen["actual"].mean() - best["actual"].mean()
-            hit = len(set(chosen["valid_from"]) & set(best["valid_from"])) / cheapest_hours
+            chosen = g.sort_values(["p50", "valid_from"], kind="stable").head(cheapest_hours)
+            cutoff = g["actual"].nsmallest(cheapest_hours).iloc[-1]
+            regret = chosen["actual"].mean() - g["actual"].nsmallest(cheapest_hours).mean()
+            # An hour tied with the day's cutoff price is as cheap as the truly cheapest set.
+            hit = float((chosen["actual"] <= cutoff + 1e-9).sum()) / cheapest_hours
             entry |= {"cheapest_regret": _round(regret), "cheapest_hit_rate": _round(hit)}
             regrets.append(regret)
             hits.append(hit)

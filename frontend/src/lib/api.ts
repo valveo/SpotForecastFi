@@ -81,6 +81,8 @@ export interface LeadMetrics {
   bias: number | null;
   p10_p90_coverage: number | null;
   naive_mae: number | null;
+  paired_hours?: number;
+  paired_mae?: number | null; // model MAE on the hours the naive reference has
 }
 
 export interface Metrics {

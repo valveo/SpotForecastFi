@@ -394,3 +394,17 @@ def test_backfill_run_hours(db, tmp_path):
         run_hours=(0,),
     )
     assert failures == [] and seen and all(r.endswith("T00:00") for r in seen)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://single-runs-api.open-meteo.com/v1/forecast",
+        "https://customer-single-runs-api.open-meteo.com/v1/forecast",
+    ],
+)
+def test_client_requests_the_exact_endpoint_path(endpoint):
+    seen = []
+    client = OpenMeteoClient(endpoint, transport=httpx.MockTransport(handler_for(seen)), sleep=lambda s: None)
+    client.run(datetime(2026, 12, 10, tzinfo=UTC), LOCS, VARS)
+    assert str(seen[0].url).split("?")[0] == endpoint  # no trailing slash

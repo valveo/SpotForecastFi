@@ -16,6 +16,7 @@ import json
 import logging
 import shutil
 import tarfile
+import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +40,9 @@ RELEASE_DIR_PREFIX = "release-"
 MEMBERS = (MODEL_FILE, MANIFEST_FILE)  # required
 OPTIONAL_MEMBERS = tuple(QUANTILE_FILES.values())
 MAX_MEMBER_BYTES = 64 * 1024 * 1024
+# The whole archive: every allowed member at most once, at most this much in total.
+MAX_ARCHIVE_MEMBERS = len(MEMBERS) + len(OPTIONAL_MEMBERS)
+MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 GITHUB_ISSUER = "https://token.actions.githubusercontent.com"
 WORKFLOW_PATH = ".github/workflows/model-release.yml"
 
@@ -77,14 +81,22 @@ def extract(archive: Path, target: Path) -> None:
     """Unpack exactly the expected files; anything else (links, paths, extras) is refused."""
     target.mkdir(parents=True, exist_ok=False)
     seen: set[str] = set()
+    total = 0
     with tarfile.open(archive, "r:gz") as tar:
-        for member in tar.getmembers():
+        # Iterate lazily (not getmembers()), so a hostile archive with huge numbers of
+        # headers is refused after the first unexpected one instead of being indexed whole.
+        for count, member in enumerate(tar, start=1):
+            if count > MAX_ARCHIVE_MEMBERS:
+                raise ReleaseError("archive has too many members")
             if member.name not in (*MEMBERS, *OPTIONAL_MEMBERS) or member.name in seen:
                 raise ReleaseError(f"unexpected archive member {member.name!r}")
             if not member.isreg():
                 raise ReleaseError(f"archive member {member.name!r} is not a regular file")
             if member.size > MAX_MEMBER_BYTES:
                 raise ReleaseError(f"archive member {member.name!r} is too large")
+            total += member.size
+            if total > MAX_ARCHIVE_BYTES:
+                raise ReleaseError("archive is too large")
             source = tar.extractfile(member)
             if source is None:
                 raise ReleaseError(f"cannot read {member.name!r}")
@@ -134,8 +146,11 @@ def install(
     final = models_dir / f"{RELEASE_DIR_PREFIX}{archive.name.removesuffix(ASSET_SUFFIX)}"
     if final.exists():
         raise ReleaseError(f"{final.name} is already installed")
-    staging = models_dir / f".staging-{final.name}"
-    shutil.rmtree(staging, ignore_errors=True)
+    # A fresh staging directory per call: concurrent installers never share or clean up
+    # each other's files. It is on the same file system, so the final rename is atomic.
+    models_dir.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=f".staging-{final.name}-", dir=models_dir))
+    staging = work / "model"
     try:
         extract(archive, staging)
         try:
@@ -144,9 +159,8 @@ def install(
             raise ReleaseError(f"model does not load: {exc}") from exc
         (staging / RELEASE_INFO).write_text(json.dumps(info, indent=2, sort_keys=True), encoding="utf-8")
         staging.rename(final)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     return Installed(final, model)
 
 

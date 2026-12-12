@@ -96,9 +96,14 @@ function offsetMs(t: number, tz: string): number {
 
 /** The instant (ms) of local midnight starting the day YYYY-MM-DD in the site's time zone. */
 export function localMidnight(day: string, tz = timezone.value): number {
+  return localWallTime(day, 0, tz);
+}
+
+/** The instant (ms) of local wall time `hour`:00 on `day` in `tz`. */
+export function localWallTime(day: string, hour: number, tz = timezone.value): number {
   const [y, m, d] = day.split("-").map(Number) as [number, number, number];
-  const wall = Date.UTC(y, m - 1, d);
+  const wall = Date.UTC(y, m - 1, d, hour);
   let t = wall - offsetMs(wall, tz);
-  t = wall - offsetMs(t, tz); // a second pass settles a DST change near midnight
+  t = wall - offsetMs(t, tz); // a second pass settles a DST change near that time
   return t;
 }

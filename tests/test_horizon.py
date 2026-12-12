@@ -220,3 +220,35 @@ def test_level_correction_shifts_the_whole_band_by_the_recent_d1_error(trained):
         assert np.allclose(plain.loc[ok, col] - shift, fixed.loc[ok, col])
     # Baseline hours (no model) are not shifted.
     assert plain.loc[~ok, "p50"].equals(fixed.loc[~ok, "p50"])
+
+
+def test_hours_without_a_finite_model_median_keep_the_baseline(trained, monkeypatch):
+    data, path = trained
+    model = WeatherModel.load(path, LOCS)
+    model.manifest["acceptance"] = {"accepted_offsets": [1, 2, 3]}
+    now = pd.Timestamp("2025-11-20T08:00Z")
+    hours = service.target_hours(pd.Timestamp("2025-11-20T22:00Z"), now, 72)
+    real = WeatherModel.predict
+    d1 = pd.Timestamp("2025-11-21", tz="Europe/Helsinki")
+
+    def broken_d1(self, feats):
+        pred = real(self, feats)
+        pred.loc[pred.index.tz_convert("Europe/Helsinki").normalize() == d1, "p50"] = np.nan
+        return pred
+
+    monkeypatch.setattr(WeatherModel, "predict", broken_d1)
+    frame, primary = service.forecast_frame(data, model, now, hours, correction_days=7)
+    day = frame.index.tz_convert("Europe/Helsinki").normalize()
+    first = frame[day == d1]
+    assert len(first) and (first["status"] == "degraded").all()
+    assert first["p50"].notna().all()  # baseline, not a NaN "ok" row
+    assert (first["version"] == service.BASELINE_VERSION).all()
+    assert np.isnan(first["p10"]).all()  # the shift touched no baseline hour
+    later = frame[day > d1]
+    assert (later.loc[later.index.isin(hours), "status"] == "ok").any()
+    assert primary == service.model_version(model)  # it still produced D+2/D+3
+
+    monkeypatch.setattr(WeatherModel, "predict", lambda self, feats: real(self, feats).assign(p50=np.nan))
+    frame, primary = service.forecast_frame(data, model, now, hours)
+    assert primary == service.BASELINE_VERSION
+    assert (frame["status"] != "ok").all()

@@ -99,3 +99,30 @@ describe("D+4..D+5 blocks", () => {
     expect(blocks[0]!.mid).toBeCloseTo(4); // hours 0..8
   });
 });
+
+describe("block boundaries in other site zones", () => {
+  it("uses local wall times even when DST changes after the morning", () => {
+    // America/Havana switches at 00:00 -> 01:00 on 2026-03-08; Chile (America/Santiago) at 24:00.
+    const b = partBounds("2026-03-08", "America/Havana");
+    expect(new Date(b.day[0]).toISOString()).toBe("2026-03-08T12:00:00.000Z"); // 08:00 CDT
+    const nepal = partBounds("2026-06-10", "Asia/Kathmandu"); // +05:45
+    expect(new Date(nepal.night[0]).toISOString()).toBe("2026-06-09T18:15:00.000Z");
+    expect(new Date(nepal.day[0]).toISOString()).toBe("2026-06-10T02:15:00.000Z");
+  });
+
+  it("keeps hourly UTC rows that cross local midnight in both days' blocks", () => {
+    const now = Date.parse("2026-06-05T06:00:00Z");
+    const start = Date.parse("2026-06-09T18:00:00Z"); // 23:45 local, D+4 in Kathmandu
+    const list: Row[] = Array.from({ length: 30 }, (_, i) => ({
+      start: new Date(start + i * 3600e3).toISOString(),
+      end: new Date(start + (i + 1) * 3600e3).toISOString(),
+      state: "forecast",
+      p: 1,
+      lo: 0,
+      hi: 2,
+    }));
+    const { blocks } = splitHorizon(list, now, "Asia/Kathmandu", (r) => r.p, (r) => r.lo, (r) => r.hi);
+    // 2026-06-10 00:00..24:00 local is fully covered: all three blocks are shown.
+    expect(blocks.filter((b) => b.day === "2026-06-10")).toHaveLength(3);
+  });
+});

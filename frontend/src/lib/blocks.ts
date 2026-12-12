@@ -3,11 +3,11 @@
 // The forecast reaches the end of D+5 (local), but only for lead days the model
 // was accepted for and hours a weather run covers. D+1..D+3 are shown hourly;
 // D+4 and D+5 are less certain, so they are shown as 8-hour means in the site's
-// time zone: night 00-08, day 08-16, evening 16-24. A DST change falls in the
-// night block, which then has 7 or 9 hours. A block is shown only when every
+// time zone: night 00-08, day 08-16, evening 16-24 local wall time. A block that
+// contains a DST change has 7 or 9 hours. A block is shown only when every
 // moment of it has a value; a horizon that is missing is simply not shown.
 
-import { localDay, localMidnight } from "@/lib/format";
+import { localDay, localMidnight, localWallTime } from "@/lib/format";
 import type { Interval } from "@/lib/series";
 import { meanBetween } from "@/lib/series";
 
@@ -22,7 +22,10 @@ export interface Block {
   lead: number;
   part: Part;
   mid: number;
-  /** Mean of the hourly P10 and P90 values: the range a typical hour of the block should fall in. */
+  /**
+   * Mean of the hourly P10 and P90 values. Descriptive only: it is not a calibrated
+   * interval for the block's mean price, and the UI labels it "mean of hourly P10/P90".
+   */
   low: number | null;
   high: number | null;
 }
@@ -46,9 +49,10 @@ export function leadDay(start: string | number, now: number, tz: string): number
 
 /** The night/day/evening boundaries of a local day (ms): DST-aware. */
 export function partBounds(day: string, tz: string): Record<Part, [number, number]> {
+  // From local wall times, so a DST change at any hour shifts no boundary.
   const next = localMidnight(addDays(day, 1), tz);
-  const morning = next - 16 * 3600e3;
-  const afternoon = next - 8 * 3600e3;
+  const morning = localWallTime(day, 8, tz);
+  const afternoon = localWallTime(day, 16, tz);
   return { night: [localMidnight(day, tz), morning], day: [morning, afternoon], evening: [afternoon, next] };
 }
 
@@ -86,8 +90,11 @@ export function splitHorizon<T extends Interval & { state: string }>(
       hourly.push(r);
       continue;
     }
-    const day = localDay(r.start, tz);
-    late.set(day, [...(late.get(day) ?? []), r]);
+    // A row that crosses local midnight (a site zone with a non-whole-hour offset)
+    // belongs to both days; meanBetween/covered clip it to each block.
+    for (const day of new Set([localDay(r.start, tz), localDay(Date.parse(r.end) - 1, tz)])) {
+      late.set(day, [...(late.get(day) ?? []), r]);
+    }
   }
   const blocks: Block[] = [];
   for (const [day, dayRows] of [...late.entries()].sort(([a], [b]) => a.localeCompare(b))) {
