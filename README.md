@@ -255,7 +255,10 @@ one.
 
 Settings: `MODEL_UPDATES=false` turns fetching off, `MODEL_PIN=<asset name>` installs one
 release only, `MODEL_REPO` points at a fork. Your own model from the trainer is used when
-no release model loads, or when `MODEL_DIR` pins it.
+no release model loads, or when `MODEL_DIR` pins it. Among your own models, one that
+passed the acceptance check is preferred, then the newest by training time (not by
+directory name); one that failed it is used only if nothing else loads. A directory whose
+name starts with `.` is never picked up, which is a safe place for experiments.
 
 Check an archive by hand:
 
