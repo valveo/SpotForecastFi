@@ -265,7 +265,16 @@ def _ensure_version(conn, version: str, model: WeatherModel | None, activate: bo
             "sha256": "",
             "metrics": {},
         }
-    conn.execute(insert(ModelVersion).values(**values).on_conflict_do_nothing())
+    stmt = insert(ModelVersion).values(**values)
+    if model is not None and version != BASELINE_VERSION:
+        # Same artefact (same hash) may have moved or gained metrics, e.g. after a rename.
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[ModelVersion.version],
+            set_={"artifact_path": stmt.excluded.artifact_path, "metrics": stmt.excluded.metrics},
+        )
+    else:
+        stmt = stmt.on_conflict_do_nothing()
+    conn.execute(stmt)
     if not activate:
         return
     active = conn.execute(select(ModelVersion.version).where(ModelVersion.active)).scalar()

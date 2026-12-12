@@ -212,15 +212,25 @@ def price_coverage(conn: Connection) -> list[dict]:
     return [dict(r._mapping) for r in rows]
 
 
-def models(conn: Connection) -> list[dict]:
+def models(conn: Connection, tz: str = "Europe/Helsinki") -> list[dict]:
+    """Installed models, each with the lead days it served in the latest forecast run."""
     rows = conn.execute(
         text(
             """
-            SELECT version, origin, model_type, training_cutoff, feature_schema, metrics, active,
-                   installed_at
-            FROM model_versions ORDER BY active DESC, installed_at DESC
+            WITH latest AS (SELECT max(issued_at) AS issued_at FROM price_forecasts)
+            SELECT m.version, m.origin, m.model_type, m.training_cutoff, m.feature_schema, m.metrics,
+                   m.active, m.installed_at, m.artifact_path, served.lead_days
+            FROM model_versions m
+            LEFT JOIN LATERAL (
+                SELECT array_agg(DISTINCT CAST(f.valid_from AT TIME ZONE :tz AS date)
+                                 - CAST(f.issued_at AT TIME ZONE :tz AS date)) AS lead_days
+                FROM price_forecasts f, latest
+                WHERE f.model_version = m.version AND f.status = 'ok' AND f.issued_at = latest.issued_at
+            ) served ON true
+            ORDER BY m.active DESC, m.installed_at DESC
             """
-        )
+        ),
+        {"tz": tz},
     )
     return [dict(r._mapping) for r in rows]
 
