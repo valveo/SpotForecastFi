@@ -88,7 +88,8 @@ def training_rows(
     return rows[rows["target"].notna()]
 
 
-TARGETS = ("level", "residual")
+TARGETS = ("level", "residual", "scaled")
+SPREAD_FLOOR = 20.0  # EUR/MWh: smallest daily range a scaled model divides by
 
 
 def level_base(feats: pd.DataFrame) -> pd.Series:
@@ -97,14 +98,31 @@ def level_base(feats: pd.DataFrame) -> pd.Series:
     return feats["fi_median_4w"].fillna(feats["fi_same_hour_last_week"]).fillna(feats["fi_last_day_mean"])
 
 
-def relative_prices(feats: pd.DataFrame, base: np.ndarray) -> pd.DataFrame:
-    """Price features minus the level base, so a residual model is level-invariant too:
-    otherwise a price level outside the training range still pulls the residual."""
+def level_spread(feats: pd.DataFrame) -> pd.Series:
+    """Recent price swing a scaled model measures in: yesterday's max - min (known at
+    decision time), at least SPREAD_FLOOR so quiet days do not blow the target up."""
+    spread = feats["fi_last_day_max"] - feats["fi_last_day_min"]
+    return spread.fillna(SPREAD_FLOOR).clip(lower=SPREAD_FLOOR)
+
+
+def relative_prices(feats: pd.DataFrame, base: np.ndarray, scale: np.ndarray | float = 1.0) -> pd.DataFrame:
+    """Price features minus the level base (and divided by the spread for a scaled
+    model), so the model is level-invariant too: otherwise a price level outside the
+    training range still pulls the residual."""
     out = feats.copy()
     for col in out.columns:
         if col.startswith("fi_") or col.endswith("_last_day_mean"):
-            out[col] = out[col].to_numpy(dtype=float) - base
+            out[col] = (out[col].to_numpy(dtype=float) - base) / scale
     return out
+
+
+def target_frame(feats: pd.DataFrame, target: str) -> tuple[np.ndarray, np.ndarray]:
+    """(base, scale) per row: price = base + scale * model output."""
+    if target == "level":
+        return np.zeros(len(feats)), np.ones(len(feats))
+    base = level_base(feats).to_numpy(dtype=float)
+    scale = level_spread(feats).to_numpy(dtype=float) if target == "scaled" else np.ones(len(feats))
+    return base, scale
 
 
 def has_weather(feats: pd.DataFrame) -> pd.Series:
@@ -126,19 +144,16 @@ class WeatherModel:
         """P10/P50/P90 per row; rows without weather are NaN (never guessed)."""
         if list(feats.columns) != self.features:
             raise ModelError("feature columns do not match the model's schema")
-        if self.manifest.get("target", "level") == "residual":
-            base = level_base(feats).to_numpy(dtype=float)
-            x = relative_prices(feats, base).to_numpy(dtype=float)
-        else:
-            base = np.zeros(len(feats))
-            x = feats.to_numpy(dtype=float)
-        p50 = self.booster.predict(x) + base
+        target = self.manifest.get("target", "level")
+        base, scale = target_frame(feats, target)
+        x = (feats if target == "level" else relative_prices(feats, base, scale)).to_numpy(dtype=float)
+        p50 = self.booster.predict(x) * scale + base
         offsets = feats["day_offset"].astype(int).astype(str)
         if self.quantiles:
             shift = self.manifest.get("conformal", {})
             q = offsets.map(lambda o: shift.get(o, 0.0)).to_numpy(dtype=float)
-            lo = self.quantiles["p10"].predict(x) + base - q
-            hi = self.quantiles["p90"].predict(x) + base + q
+            lo = (self.quantiles["p10"].predict(x) - q) * scale + base
+            hi = (self.quantiles["p90"].predict(x) + q) * scale + base
         else:
             band = self.manifest.get("band", {})
             lo = p50 + offsets.map(lambda o: band.get(o, {}).get("p10", np.nan)).to_numpy(dtype=float)
@@ -241,14 +256,17 @@ def train(
     names = feature_names(locations)
     if target not in TARGETS:
         raise ModelError(f"unknown target {target!r}, use one of {TARGETS}")
-    if target == "residual":
-        # Learn the deviation from the recent price level, so a level shift between
-        # training and use (season, fuel prices) does not become a forecast bias.
-        base = level_base(rows).to_numpy(dtype=float)
+    if target != "level":
+        # residual: learn the deviation from the recent price level, so a level shift
+        # between training and use (season, fuel prices) does not become a forecast bias.
+        # scaled: also measure it in yesterday's price range, so the forecast's swing
+        # follows how volatile prices are now (a flat model under-draws peaks otherwise).
+        base, scale = target_frame(rows, target)
         keep = ~np.isnan(base)
         rows = rows[keep].copy()
-        rows["target"] = rows["target"].to_numpy(dtype=float) - base[keep]
-        rows[names] = relative_prices(rows[names], base[keep])
+        base, scale = base[keep], scale[keep]
+        rows["target"] = (rows["target"].to_numpy(dtype=float) - base) / scale
+        rows[names] = relative_prices(rows[names], base, scale)
     train_rows = rows[rows["decision_time"] < valid_from]
     val_rows = rows[rows["decision_time"] >= valid_from]
     if len(train_rows) < 500 or len(val_rows) < 100:

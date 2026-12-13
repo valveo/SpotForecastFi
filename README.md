@@ -221,8 +221,11 @@ docker compose --profile trainer run --rm trainer backtest --since 2026-09-01 --
 `--target residual` trains on the deviation from the 4-week median of the same hour
 (with the price features also taken relative to it) instead of the price itself, so a
 shift in the price level between training and use (season, fuel prices, a gap in the
-training data) does not turn into a constant forecast bias. Compare both on the same
-locked test before choosing.
+training data) does not turn into a constant forecast bias. `--target scaled` goes
+one step further: it divides that deviation (and the relative price features) by
+yesterday's price range, at least 20 EUR/MWh, so the forecast's daily swing follows how
+volatile prices are now. A model trained on calmer years otherwise draws winter peaks
+too flat. Compare them on the same locked test before choosing.
 
 The last 90 days are the locked test, the 60 days before them the validation period
 (early stopping, and calibrating P10..P90 per lead day so that about 80 % of prices fall

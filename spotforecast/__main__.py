@@ -529,10 +529,11 @@ def main(argv: list[str] | None = None) -> int:
     p_train.add_argument("--out", help="model directory, default /data/models/local-<time>")
     p_train.add_argument(
         "--target",
-        choices=["level", "residual"],
+        choices=["level", "residual", "scaled"],
         default="level",
         help="level: the price itself; residual: its deviation from the 4-week median of the same "
-        "hour (robust to level shifts between training and use)",
+        "hour (robust to level shifts between training and use); scaled: that deviation divided by "
+        "yesterday's price range (the swing follows current volatility)",
     )
     p_train.set_defaults(func=cmd_train)
     p_package = sub.add_parser("package-model", help="make a release archive of a trained model")

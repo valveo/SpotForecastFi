@@ -153,6 +153,37 @@ def test_residual_target_corrects_a_level_shift():
     assert abs(bias["residual"]) < 10, bias
 
 
+def test_scaled_target_follows_a_rise_in_volatility():
+    """Training at one price swing, testing with the swing tripled: the scaled model's
+    daily range follows more closely than the residual model's."""
+    prices, weather = synthetic(days=220)
+    cut = pd.Timestamp("2025-11-01T00:00Z")
+
+    def louder(s):
+        daily = s.groupby(s.index.floor("D")).transform("mean")
+        return s.where(s.index < cut, daily + 3 * (s - daily))
+
+    loud = {a: louder(s) for a, s in prices.items()}
+    data = FeatureData(prices=loud, weather=weather, locations=LOCS)
+    rows = training_rows(data, date(2025, 7, 1), date(2025, 10, 20))
+    valid_from = pd.Timestamp("2025-09-20T00:00Z")
+    resid = train(rows, LOCS, valid_from, {}, max_rounds=200, target="residual")
+    scaled = train(rows, LOCS, valid_from, {}, max_rounds=200, target="scaled")
+    assert scaled.manifest["target"] == "scaled"
+    ratio = {}
+    for name, m in (("residual", resid), ("scaled", scaled)):
+        r = []
+        for day in range(5):
+            decision = pd.Timestamp("2025-12-05T08:00Z") + pd.Timedelta(days=day)
+            hours = day_hours(decision.date() + pd.Timedelta(days=1))
+            band = m.predict(build_features(data, decision, hours))
+            actual = loud["FI"].reindex(hours)
+            r.append((band["p50"].max() - band["p50"].min()) / (actual.max() - actual.min()))
+            assert (band["p10"] <= band["p50"]).all() and (band["p50"] <= band["p90"]).all()
+        ratio[name] = float(np.mean(r))
+    assert abs(ratio["scaled"] - 1) < abs(ratio["residual"] - 1) / 2, ratio
+
+
 def test_local_model_order_ignores_directory_names(trained, tmp_path):
     import json
     import shutil
