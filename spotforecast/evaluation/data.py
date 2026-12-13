@@ -33,24 +33,44 @@ def load_prices(
     return frame
 
 
+WEATHER_CHUNK_ROWS = 250_000
+
+
 def load_weather(engine: Engine, model: str = "ecmwf_ifs", since: pd.Timestamp | None = None) -> pd.DataFrame:
-    """Stored weather runs: issued_at, available_at, location, variable, valid_from, value."""
+    """Stored weather runs: issued_at, available_at, location, variable, valid_from, value.
+
+    Read in chunks with location and variable as categoricals: a full history is tens of
+    millions of rows, and plain Python strings and datetimes per row took over 10 GB.
+    """
+    params = {"source": f"open-meteo:{model}", "since": None if since is None else since.to_pydatetime()}
+    where = (
+        "FROM input_forecasts WHERE source = :source AND issued_at IS NOT NULL "
+        "AND (CAST(:since AS timestamptz) IS NULL OR issued_at >= :since)"
+    )
     with engine.connect() as conn:
-        frame = pd.read_sql(
-            text(
-                "SELECT issued_at, available_at, area AS location, metric AS variable, valid_from, value "
-                "FROM input_forecasts WHERE source = :source AND issued_at IS NOT NULL "
-                "AND (CAST(:since AS timestamptz) IS NULL OR issued_at >= :since)"
-            ),
-            conn,
-            params={
-                "source": f"open-meteo:{model}",
-                "since": None if since is None else since.to_pydatetime(),
-            },
-        )
-    for col in ("issued_at", "available_at", "valid_from"):
-        frame[col] = pd.to_datetime(frame[col], utc=True)
-    return frame
+        names = conn.execute(text(f"SELECT DISTINCT area, metric {where}"), params).all()
+        locations = pd.CategoricalDtype(sorted({a for a, _ in names}))
+        variables = pd.CategoricalDtype(sorted({m for _, m in names}))
+        chunks = []
+        # Server-side cursor: without it the driver fetches every row up front anyway.
+        stream = conn.execution_options(stream_results=True, max_row_buffer=WEATHER_CHUNK_ROWS)
+        select = "SELECT issued_at, available_at, area AS location, metric AS variable, valid_from, value"
+        for chunk in pd.read_sql(
+            text(f"{select} {where}"),
+            stream,
+            params=params,
+            chunksize=WEATHER_CHUNK_ROWS,
+        ):
+            for col in ("issued_at", "available_at", "valid_from"):
+                chunk[col] = pd.to_datetime(chunk[col], utc=True)
+            chunk["location"] = chunk["location"].astype(locations)
+            chunk["variable"] = chunk["variable"].astype(variables)
+            chunk["value"] = chunk["value"].astype(float)
+            chunks.append(chunk)
+    columns = ["issued_at", "available_at", "location", "variable", "valid_from", "value"]
+    if not chunks:
+        return pd.DataFrame(columns=columns)
+    return pd.concat(chunks, ignore_index=True)[columns]
 
 
 def outage_lookup(engine: Engine, area: str = "FI"):

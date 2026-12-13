@@ -70,12 +70,16 @@ def test_future_data_does_not_change_features(data):
     poisoned_prices = {
         a: s.where(s.index < pd.Timestamp("2025-09-10T22:00Z"), 1e9) for a, s in data.prices.items()
     }
-    w = data.weather.copy()
+    _, w = synthetic()  # FeatureData empties its long weather table after init
     w.loc[w["available_at"] > decision, "value"] = 1e9
     poisoned = FeatureData(prices=poisoned_prices, weather=w, locations=LOCS)
     pd.testing.assert_frame_equal(
         build_features(data, decision, hours), build_features(poisoned, decision, hours)
     )
+
+
+def test_long_weather_table_is_released_after_init(data):
+    assert data.weather.empty and data.has_weather
 
 
 def test_train_save_load_and_beat_baseline(data, tmp_path):

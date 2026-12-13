@@ -36,7 +36,8 @@ class FeatureData:
     """All inputs, loaded once. Prices are hourly Series by area (EUR/MWh)."""
 
     prices: dict[str, pd.Series]
-    # columns: issued_at, available_at, location, variable, valid_from, value
+    # columns: issued_at, available_at, location, variable, valid_from, value. Consumed
+    # by __post_init__ into one wide table per run and then emptied to free memory.
     weather: pd.DataFrame
     locations: tuple[str, ...]
     outages: OutageLookup | None = None
@@ -51,12 +52,20 @@ class FeatureData:
             return
         runs = w.groupby("issued_at", as_index=False)["available_at"].min().sort_values("available_at")
         self._runs = runs.reset_index(drop=True)
+        # Plain string labels per run (the loader may hand location/variable over as
+        # categoricals to save memory; the feature code looks columns up by name).
         self._by_run = {
-            run: g.pivot_table(
+            run: g.astype({"variable": str, "location": str}).pivot_table(
                 index="valid_from", columns=["variable", "location"], values="value", aggfunc="last"
             )
-            for run, g in w.groupby("issued_at")
+            for run, g in w.groupby("issued_at", observed=True)
         }
+        # The per-run tables hold everything the features need; drop the long table.
+        self.weather = w.iloc[0:0]
+
+    @property
+    def has_weather(self) -> bool:
+        return bool(self._by_run)
 
     def weather_runs(self, decision: pd.Timestamp, limit: int = RUNS_BACK) -> list[pd.Timestamp]:
         """Runs available at the decision time, newest initialisation first."""

@@ -24,6 +24,7 @@ from spotforecast.timeutil import (
     same_local_time_weeks_before,
     to_hourly,
 )
+from tests.conftest import needs_db
 
 UTC = "UTC"
 
@@ -309,3 +310,39 @@ def test_debiased_removes_a_constant_level_error_without_leaking():
     assert abs(error) < 1e-9
     # The correction uses only forecasts issued before the decision.
     assert all(c <= decision for c in calls)
+
+
+@needs_db
+def test_load_weather_streams_in_chunks_with_categoricals(db, monkeypatch):
+    from sqlalchemy import text
+
+    from spotforecast.evaluation import data as data_module
+    from spotforecast.features.weather_model import FeatureData
+
+    with db.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO source_runs(source, dataset, retrieved_at, available_at, availability_basis, status) "
+                "SELECT 'open-meteo:ecmwf_ifs', 'x', timestamptz '2025-01-01' + i * interval '1 day', now(), "
+                "'retrieved', 'ok' FROM generate_series(0, 2) i"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO input_forecasts(run_id, source, metric, area, issued_at, retrieved_at, available_at, "
+                "valid_from, valid_to, value, unit) "
+                "SELECT d + 1, 'open-meteo:ecmwf_ifs', m, l, r, r, r + interval '6 hours', r + h * interval '1 hour', "
+                "r + (h + 1) * interval '1 hour', d * 1000 + h, 'u' "
+                "FROM generate_series(0, 2) d, LATERAL (SELECT timestamptz '2025-01-01' + d * interval '1 day' AS r) x, "
+                "unnest(array['Helsinki', 'Oulu']) l, generate_series(0, 9) h, unnest(array['temp', 'wind']) m"
+            )
+        )
+    monkeypatch.setattr(data_module, "WEATHER_CHUNK_ROWS", 7)  # many small chunks
+    w = data_module.load_weather(db)
+    assert len(w) == 3 * 2 * 10 * 2
+    assert isinstance(w["location"].dtype, pd.CategoricalDtype) and str(w["issued_at"].dtype).endswith("UTC]")
+    fd = FeatureData(prices={}, weather=w, locations=("Helsinki", "Oulu"))
+    run = pd.Timestamp("2025-01-02T00:00Z")
+    table = fd._by_run[run]
+    assert table.loc[run + pd.Timedelta(hours=3), ("wind", "Oulu")] == 1003
+    assert fd.weather.empty and fd.has_weather
