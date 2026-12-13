@@ -200,7 +200,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     locations = tuple(loc.name for loc in settings.weather_locations)
     engine = make_engine()
     data = load_feature_data(engine, locations, settings.weather_model)
-    if data.prices["FI"].empty or data.weather.empty:
+    if data.prices["FI"].empty or not data.has_weather:
         logging.error("need FI prices and weather runs; run backfill first")
         return 1
     test_first = args.until - timedelta(days=args.test_days - 1)
