@@ -157,7 +157,7 @@ services:
       <<: [*log-env, *db-env, *weather-env]
       MODEL_DIR: ${MODEL_DIR:-}
       LEVEL_CORRECTION_DAYS: ${LEVEL_CORRECTION_DAYS:-14}
-      LEVEL_CORRECTION_MODE: ${LEVEL_CORRECTION_MODE:-shift}
+      LEVEL_CORRECTION_MODE: ${LEVEL_CORRECTION_MODE:-linear}
       LEVEL_ANCHOR_HOURS: ${LEVEL_ANCHOR_HOURS:-0}
     networks: [internal]
     volumes:
