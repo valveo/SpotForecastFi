@@ -50,6 +50,10 @@ class ForecasterSettings:
     horizon_hours: int = HORIZON_HOURS
     # Level correction from each model's own recent D+1 errors (models/bias.py); 0 = off.
     level_correction_days: int = 14
+    # "shift": subtract the mean recent error; "linear": also rescale (stretches peaks).
+    level_correction_mode: str = "shift"
+    # Hours over which the error on the last known hours fades out (0 = no anchoring).
+    anchor_tau_hours: float = 0.0
 
 
 def _local_order(directory: Path) -> tuple[int, str]:
@@ -203,6 +207,8 @@ def forecast_frame(
     now: pd.Timestamp,
     hours: pd.DatetimeIndex,
     correction_days: int = 0,
+    correction_mode: str = "shift",
+    anchor_tau: float = 0.0,
 ) -> tuple[pd.DataFrame, str]:
     """p10/p50/p90/status/version per hour, and the primary version (the one for D+1).
 
@@ -221,7 +227,7 @@ def forecast_frame(
         index=hours,
     )
     primary = BASELINE_VERSION
-    shifts: dict[str, float] = {}
+    shifts: dict[str, float | tuple[float, float]] = {}
     bands: dict[str, dict[int, tuple[float, float]]] = {}
     if by_offset:
         all_hours = extended_hours(hours, now, set(by_offset))
@@ -246,10 +252,18 @@ def forecast_frame(
             pred = pred.loc[usable]
             if correction_days:
                 cal = recent_calibration(
-                    _band(m, data), fi, now, tuple(sorted(model_offsets(m) - {0})), correction_days
+                    _band(m, data),
+                    fi,
+                    now,
+                    tuple(sorted(model_offsets(m) - {0})),
+                    correction_days,
+                    mode=correction_mode,
+                    anchor_tau=anchor_tau,
                 )
                 pred = cal.apply(pred, offsets.loc[pred.index])
-                shifts[model_version(m)] = round(cal.shift, 2)
+                shifts[model_version(m)] = (
+                    round(cal.shift, 2) if cal.scale == 1.0 else (round(cal.scale, 3), round(cal.shift, 2))
+                )
                 bands[model_version(m)] = {
                     o: (round(cal.lower[o], 1), round(cal.upper[o], 1)) for o in sorted(cal.lower)
                 }
@@ -347,9 +361,21 @@ def run_once(engine: Engine, settings: ForecasterSettings, now: datetime | None 
     if len(hours) == 0:
         return 0
     by_offset = assign_models(find_models(settings))
-    frame, version = forecast_frame(data, by_offset, now_ts, hours, settings.level_correction_days)
+    frame, version = forecast_frame(
+        data,
+        by_offset,
+        now_ts,
+        hours,
+        settings.level_correction_days,
+        settings.level_correction_mode,
+        settings.anchor_tau_hours,
+    )
     if frame.attrs.get("level_shift"):
-        log.info("level correction (EUR/MWh subtracted) by model: %s", frame.attrs["level_shift"])
+        log.info(
+            "level correction (%s; shift EUR/MWh, or (scale, shift)) by model: %s",
+            settings.level_correction_mode,
+            frame.attrs["level_shift"],
+        )
         log.info("band calibration (P10 down, P90 up per lead day) by model: %s", frame.attrs["band_adjust"])
     models = {model_version(m): m for m in by_offset.values()}
     with engine.begin() as conn:

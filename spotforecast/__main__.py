@@ -258,23 +258,29 @@ def cmd_train(args: argparse.Namespace) -> int:
     # The forecaster also recalibrates the P10-P90 band from recent errors; show its
     # coverage on the locked test period next to the model's own band.
     from spotforecast.features.weather_model import build_features
-    from spotforecast.models.bias import band_coverage
+    from spotforecast.models.bias import MODES, band_coverage
 
     def band(issued, hours):
         return model.predict(build_features(data, issued, hours))
 
-    bands = band_coverage(band, hourly, test_first, args.until, OFFSETS)
-    model.manifest["metrics"]["variants"]["band"] = bands | {"window_days": WINDOW_DAYS}
-    print(f"\n== P10-P90 coverage (target 0.80), own band vs {WINDOW_DAYS}-day recalibrated ==")
-    print(
-        pd.DataFrame(
-            {
-                (name, col): {o: v[col] for o, v in per.items()}
-                for name, per in bands.items()
-                for col in ("coverage", "width_eur_mwh")
-            }
-        ).to_string()
+    variants: dict[str, tuple] = {
+        f"{mode}-{days}d": (mode, days) for mode in MODES for days in (7, WINDOW_DAYS)
+    }
+    variants |= {f"shift-{WINDOW_DAYS}d-anchor{tau}h": ("shift", WINDOW_DAYS, tau) for tau in (6, 24)}
+    variants |= {f"linear-7d-anchor{tau}h": ("linear", 7, tau) for tau in (6, 24)}
+    bands = band_coverage(band, hourly, test_first, args.until, OFFSETS, variants)
+    model.manifest["metrics"]["variants"]["band"] = bands
+    cols = (
+        "coverage",
+        "width_eur_mwh",
+        "mae_eur_mwh",
+        "bias_eur_mwh",
+        "peak_error_eur_mwh",
+        "start_mae_eur_mwh",
     )
+    for name, per in bands.items():
+        print(f"\n== recent-error calibration {name} (P10-P90 target 0.80; peak = 3 dearest hours) ==")
+        print(pd.DataFrame({c: {o: v[c] for o, v in per.items()} for c in cols}).to_string())
     from spotforecast.evaluation.acceptance import acceptance_manifest, full_report
 
     model.manifest["acceptance"] = acceptance_manifest(model.manifest["metrics"])
@@ -410,7 +416,18 @@ def _forecaster_settings():
         locations=tuple(loc.name for loc in collector.weather_locations),
         weather_model=collector.weather_model,
         level_correction_days=int(os.environ.get("LEVEL_CORRECTION_DAYS", "14") or 0),
+        level_correction_mode=_correction_mode(),
+        anchor_tau_hours=float(os.environ.get("LEVEL_ANCHOR_HOURS", "0") or 0),
     )
+
+
+def _correction_mode() -> str:
+    from spotforecast.models.bias import MODES
+
+    mode = os.environ.get("LEVEL_CORRECTION_MODE", "shift").strip() or "shift"
+    if mode not in MODES:
+        raise ConfigError(f"LEVEL_CORRECTION_MODE must be one of {', '.join(MODES)}")
+    return mode
 
 
 def cmd_forecast(args: argparse.Namespace) -> int:
