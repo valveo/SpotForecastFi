@@ -358,7 +358,7 @@ under a sub-path.
 | `GET /health` | `ok`, or `degraded` when the newest forecast is over 3 h old or no confirmed price covers the current time; active model, data freshness |
 | `GET /api/v1/prices?start=&end=&area=FI` | Confirmed prices, native resolution (15 min since Oct 2025), ISO 8601 with offset, at most 31 days |
 | `GET /api/v1/forecast?hours=72` | Newest forecast per hour, P50 with P10/P90 band |
-| `GET /api/v1/timeline?hours=72&past_hours=0` | Confirmed prices followed by forecast hours; `state` is `confirmed`, `forecast`, `stale`, `degraded` or `unavailable` |
+| `GET /api/v1/timeline?hours=72&past_hours=0&day_ahead=false` | Confirmed prices followed by forecast hours; `state` is `confirmed`, `forecast`, `stale`, `degraded` or `unavailable`. `day_ahead=true` adds `day_ahead_forecast`: for confirmed hours, the forecast available before the day-ahead auction (lead 1) |
 | `GET /api/v1/cheap-periods?hours=3&within=48&count=3` | Cheapest non-overlapping blocks, time-weighted |
 | `GET /api/v1/ha/sensor?hours=3` | Compact payload for Home Assistant |
 | `GET /api/v1/metrics?days=30` | Realised accuracy per lead day (1–3), naive reference, P10–P90 coverage, cheapest-hours hit rate, hourly lead-1 series |
