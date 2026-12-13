@@ -77,29 +77,44 @@ def debiased(
 
 
 TARGET_COVERAGE = 0.8  # P10-P90
+SCALE_LIMITS = (0.5, 2.5)  # linear mode: guard against a degenerate fit
+MODES = ("shift", "linear")
+ANCHOR_HOURS = 6  # last known hours that set the anchor
 
 
 @dataclass(frozen=True)
 class Calibration:
     """Recent-error calibration of one model at one decision time.
 
-    shift: subtracted from P10, P50 and P90 (mean D+1 error, as recent_shift).
+    scale, shift: P' = scale * P - shift for P10, P50 and P90. Mode "shift" keeps
+    scale 1 (shift = mean D+1 error, as recent_shift); mode "linear" fits
+    actual ~ scale * P50 - shift on the recent D+1 hours, which also stretches peaks.
     lower / upper: per lead day, how far P10 moves down and P90 moves up (negative
     narrows) so that each side misses about 10 % of the recent hours.
     """
 
     shift: float = 0.0
+    scale: float = 1.0
     lower: dict[int, float] = field(default_factory=dict)
     upper: dict[int, float] = field(default_factory=dict)
     days: dict[int, int] = field(default_factory=dict)
+    # Anchor: the calibrated forecast's error on the last known hours, added to the
+    # following hours with weight exp(-hours since anchor_from / anchor_tau).
+    anchor: float = 0.0
+    anchor_from: pd.Timestamp | None = None
+    anchor_tau: float = 0.0
 
     def apply(self, band: pd.DataFrame, offsets: pd.Series) -> pd.DataFrame:
         """band (p10/p50/p90) for rows whose lead day is `offsets`, calibrated."""
         lo = offsets.map(lambda o: self.lower.get(int(o), 0.0)).to_numpy(dtype=float)
         hi = offsets.map(lambda o: self.upper.get(int(o), 0.0)).to_numpy(dtype=float)
-        out = band[["p10", "p50", "p90"]] - self.shift
+        out = band[["p10", "p50", "p90"]] * self.scale - self.shift
         out["p10"] = np.minimum(out["p10"].to_numpy() - lo, out["p50"].to_numpy())
         out["p90"] = np.maximum(out["p90"].to_numpy() + hi, out["p50"].to_numpy())
+        if self.anchor and self.anchor_tau > 0 and self.anchor_from is not None:
+            ahead = ((out.index - self.anchor_from) / pd.Timedelta(hours=1)).to_numpy(dtype=float)
+            weight = np.where(ahead >= 0, np.exp(-np.maximum(ahead, 0) / self.anchor_tau), 0.0)
+            out = out.add(self.anchor * weight, axis=0)
         return out
 
 
@@ -124,6 +139,9 @@ def recent_calibration(
     decision_at: time = time(10, 0),
     cache: dict | None = None,
     coverage: float = TARGET_COVERAGE,
+    mode: str = "shift",
+    anchor_tau: float = 0.0,
+    anchor_hours: int = ANCHOR_HOURS,
 ) -> Calibration:
     """Level shift (from D+1) and per-lead-day band widening from the model's own
     re-forecasts of the last window_days known days, each issued `offset` days before.
@@ -146,7 +164,12 @@ def recent_calibration(
             if len(rows):
                 by_offset.setdefault(offset, []).append(rows)
     d1 = by_offset.get(1, [])
-    shift = float(pd.concat(d1).eval("p50 - actual").mean()) if len(d1) >= MIN_DAYS else 0.0
+    shift, scale = 0.0, 1.0
+    if len(d1) >= MIN_DAYS:
+        rows = pd.concat(d1)
+        if mode == "linear" and rows["p50"].var() > 0:
+            scale = float(np.clip(rows["p50"].cov(rows["actual"]) / rows["p50"].var(), *SCALE_LIMITS))
+        shift = float(scale * rows["p50"].mean() - rows["actual"].mean())
     side = 1 - (1 - coverage) / 2
     lower, upper, days = {}, {}, {}
     for offset, parts in by_offset.items():
@@ -154,9 +177,19 @@ def recent_calibration(
         if len(parts) < MIN_DAYS:
             continue
         rows = pd.concat(parts)
-        lower[offset] = conformal_quantile((rows["p10"] - shift - rows["actual"]).to_numpy(), side)
-        upper[offset] = conformal_quantile((rows["actual"] - (rows["p90"] - shift)).to_numpy(), side)
-    return Calibration(shift, lower, upper, days)
+        lo = rows["p10"] * scale - shift
+        hi = rows["p90"] * scale - shift
+        lower[offset] = conformal_quantile((lo - rows["actual"]).to_numpy(), side)
+        upper[offset] = conformal_quantile((rows["actual"] - hi).to_numpy(), side)
+    anchor, anchor_from = 0.0, None
+    if anchor_tau > 0 and (known, 1) in past:
+        # The latest known day as forecast at D+1, calibrated: its error on the last
+        # hours tells where the price level is right now.
+        last = past[(known, 1)].assign(actual=hourly.reindex(day_hours(known))).dropna().tail(anchor_hours)
+        if len(last):
+            anchor = float((last["actual"] - (last["p50"] * scale - shift)).mean())
+            anchor_from = day_hours(known)[-1] + pd.Timedelta(hours=1)
+    return Calibration(shift, scale, lower, upper, days, anchor, anchor_from, anchor_tau)
 
 
 def band_coverage(
@@ -165,15 +198,33 @@ def band_coverage(
     first,
     last,
     offsets: tuple[int, ...],
-    window_days: int = WINDOW_DAYS,
+    variants: dict[str, tuple] | None = None,
     decision_at: time = time(10, 0),
 ) -> dict[str, dict[str, dict[str, float]]]:
-    """P10-P90 coverage and mean width per lead day on first..last, for the model's
-    own band ("plain") and the recent-error calibrated band ("calibrated")."""
+    """Per lead day on first..last: P10-P90 coverage and mean width, P50 MAE and bias,
+    and the mean error on each day's three most expensive hours (peak_error), for the
+    model's own band ("plain") and each calibration variant
+    name -> (mode, window_days[, anchor_tau]). start_mae is the P50 MAE over the first
+    six hours of the day: for D+1, the hours right after the last known price.
+    """
+    variants = variants or {"calibrated": ("shift", WINDOW_DAYS)}
     cache: dict = {}
-    stats = {"plain": {}, "calibrated": {}}
+    stats: dict[str, dict] = {name: {} for name in ("plain", *variants)}
     for decision in decision_times(first, last, decision_at):
-        cal = recent_calibration(band, hourly, decision, offsets, window_days, decision_at, cache)
+        cals = {
+            name: recent_calibration(
+                band,
+                hourly,
+                decision,
+                offsets,
+                v[1],
+                decision_at,
+                cache,
+                mode=v[0],
+                anchor_tau=v[2] if len(v) > 2 else 0.0,
+            )
+            for name, v in variants.items()
+        }
         decision_day = decision.tz_convert(HELSINKI).date()
         for offset in offsets:
             day = decision_day + timedelta(days=offset)
@@ -186,18 +237,41 @@ def band_coverage(
             rows = cache[key].assign(actual=hourly.reindex(day_hours(day))).dropna()
             if not len(rows):
                 continue
-            fixed = cal.apply(rows, pd.Series(offset, index=rows.index))
-            for name, b in (("plain", rows), ("calibrated", fixed)):
+            idx = pd.Series(offset, index=rows.index)
+            peak = rows["actual"].nlargest(3).index
+            for name, b in (("plain", rows), *((n, c.apply(rows, idx)) for n, c in cals.items())):
+                err = b["p50"] - rows["actual"]
                 inside = (b["p10"] <= rows["actual"]) & (rows["actual"] <= b["p90"])
-                acc = stats[name].setdefault(str(offset), {"hits": 0, "n": 0, "width": 0.0})
+                acc = stats[name].setdefault(
+                    str(offset),
+                    {
+                        "hits": 0,
+                        "n": 0,
+                        "width": 0.0,
+                        "abs": 0.0,
+                        "err": 0.0,
+                        "peak": 0.0,
+                        "start": 0.0,
+                        "days": 0,
+                    },
+                )
                 acc["hits"] += int(inside.sum())
                 acc["n"] += len(rows)
                 acc["width"] += float((b["p90"] - b["p10"]).sum())
+                acc["abs"] += float(err.abs().sum())
+                acc["err"] += float(err.sum())
+                acc["peak"] += float(err.loc[peak].mean())
+                acc["start"] += float(err.iloc[:6].abs().mean())
+                acc["days"] += 1
     return {
         name: {
             o: {
                 "coverage": round(a["hits"] / a["n"], 4),
                 "width_eur_mwh": round(a["width"] / a["n"], 2),
+                "mae_eur_mwh": round(a["abs"] / a["n"], 2),
+                "bias_eur_mwh": round(a["err"] / a["n"], 2),
+                "peak_error_eur_mwh": round(a["peak"] / a["days"], 2),
+                "start_mae_eur_mwh": round(a["start"] / a["days"], 2),
                 "hours": a["n"],
             }
             for o, a in sorted(per.items())

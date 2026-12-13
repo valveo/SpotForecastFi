@@ -252,3 +252,62 @@ def test_calibration_widens_a_band_that_is_too_narrow():
     stats = band_coverage(narrow, hourly, date(2026, 10, 1), date(2026, 11, 20), (1, 2))
     assert stats["plain"]["1"]["coverage"] < 0.2
     assert 0.72 < stats["calibrated"]["1"]["coverage"] < 0.88
+
+
+def test_linear_calibration_stretches_peaks_that_shift_cannot():
+    from spotforecast.models.bias import band_coverage, recent_calibration
+
+    hours = pd.date_range("2026-09-01T00:00Z", "2026-11-30T00:00Z", freq="h")
+    rng = np.random.default_rng(2)
+    shape = pd.Series(10 * np.sin(np.arange(len(hours)) / 24 * 2 * np.pi), index=hours)
+    hourly = 80 + 2 * shape + rng.normal(0, 2, len(hours))  # actual swings twice as wide
+
+    def flat(issued, hrs):  # right shape, half the amplitude, 30 too low
+        p50 = 50 + shape.reindex(hrs)
+        return pd.DataFrame({"p10": p50 - 5, "p50": p50, "p90": p50 + 5})
+
+    (decision,) = decision_times(date(2026, 11, 1), date(2026, 11, 1))
+    lin = recent_calibration(flat, hourly, decision, (1,), 14, mode="linear")
+    assert abs(lin.scale - 2) < 0.1
+    stats = band_coverage(
+        flat,
+        hourly,
+        date(2026, 10, 1),
+        date(2026, 11, 20),
+        (1,),
+        {"shift": ("shift", 14), "linear": ("linear", 14)},
+    )
+    assert abs(stats["shift"]["1"]["bias_eur_mwh"]) < 1 and abs(stats["linear"]["1"]["bias_eur_mwh"]) < 1
+    assert stats["shift"]["1"]["peak_error_eur_mwh"] < -8  # shift misses the peaks
+    assert abs(stats["linear"]["1"]["peak_error_eur_mwh"]) < 3
+    assert stats["linear"]["1"]["mae_eur_mwh"] < stats["shift"]["1"]["mae_eur_mwh"] / 2
+
+
+def test_anchor_removes_the_step_after_the_last_known_hours():
+    from spotforecast.models.bias import band_coverage, recent_calibration
+
+    hours = pd.date_range("2026-09-01T00:00Z", "2026-11-30T00:00Z", freq="h")
+    # Level jumps by +40 on 2026-11-01 and stays: a 14-day shift lags behind.
+    hourly = pd.Series(np.where(hours >= pd.Timestamp("2026-10-31T22:00Z"), 100.0, 60.0), index=hours)
+
+    def model(issued, hrs):
+        return pd.DataFrame({"p10": 50.0, "p50": 60.0, "p90": 70.0}, index=hrs)
+
+    (decision,) = decision_times(date(2026, 11, 3), date(2026, 11, 3))
+    plain = recent_calibration(model, hourly, decision, (1,), 14)
+    anchored = recent_calibration(model, hourly, decision, (1,), 14, anchor_tau=24)
+    assert anchored.anchor > 30 and anchored.anchor_from is not None
+    day = day_hours(date(2026, 11, 4))
+    rows = model(decision, day)
+    offsets = pd.Series(1, index=day)
+    first = day[0]
+    assert anchored.apply(rows, offsets).loc[first, "p50"] > plain.apply(rows, offsets).loc[first, "p50"] + 25
+    stats = band_coverage(
+        model,
+        hourly,
+        date(2026, 11, 2),
+        date(2026, 11, 8),
+        (1,),
+        {"s": ("shift", 14), "a": ("shift", 14, 24)},
+    )
+    assert stats["a"]["1"]["start_mae_eur_mwh"] < stats["s"]["1"]["start_mae_eur_mwh"] / 2

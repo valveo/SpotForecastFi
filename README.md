@@ -312,6 +312,20 @@ validation period does not follow a change in price volatility; this does. `trai
 prints and stores the band's coverage on the locked test period, with and without the
 recalibration (`metrics.variants.band`). `LEVEL_CORRECTION_DAYS=0` turns this off as well.
 
+`LEVEL_CORRECTION_MODE=linear` (default `shift`) fits `actual ≈ scale × P50 − shift` on
+the same recent D+1 hours instead of a shift alone (scale limited to 0.5–2.5), so a
+model whose peaks are too flat after a regime change gets them stretched. A positive
+rescale leaves the hour ranking unchanged. `train` compares `shift` and `linear` with
+7- and 14-day windows on the locked test period: coverage, width, MAE, bias and the
+error on each day's three most expensive hours.
+
+`LEVEL_ANCHOR_HOURS` (default `0`, off) anchors the start of the forecast to the
+latest known prices. The calibrated forecast's mean error on the last six known hours
+is added to the following hours, fading with `exp(-hours / LEVEL_ANCHOR_HOURS)`. That
+removes the step at the boundary between confirmed prices and the forecast when the
+level has just moved. `train` reports anchors of 6 and 24 hours (`start_mae` = error
+on the first six hours of the day).
+
 The web UI (Finnish or English, following the browser; switch at the top right) has five views:
 
 - **Prices**: confirmed prices and the 72 h forecast with its P10–P90 range, the price now,
@@ -467,6 +481,8 @@ See [.env.example](.env.example) for every setting with its default. The main on
 | `SPOTFORECAST_VERSION` | Image tag: `latest`, `edge` or a release such as `0.1` |
 | `MODEL_UPDATES`, `MODEL_PIN`, `MODEL_REPO`, `MODEL_DIR` | Prebuilt model fetching, see above |
 | `LEVEL_CORRECTION_DAYS` | Forecaster level correction window in days, `0` = off (default 14) |
+| `LEVEL_CORRECTION_MODE` | `shift` (default) or `linear` (also rescales peaks) |
+| `LEVEL_ANCHOR_HOURS` | Fade-out of the anchor to the latest known prices in hours, `0` = off |
 | `ARCHIVE_DATASETS`, `ARCHIVE_INTERVAL_MINUTES`, `ARCHIVE_RETENTION_DAYS` | Fingrid archive; retention 0 keeps everything (keep it at 0 until the data has been imported into the database) |
 
 Each container gets only the settings and secrets it needs. `docker-compose.yml`
