@@ -167,7 +167,10 @@ function tooltip(params: TipParam[] | TipParam): string {
     const elo = low(e);
     const ehi = high(e);
     const range = elo !== null && ehi !== null ? ` (${num(elo)}…${num(ehi)})` : "";
-    lines.push(`${t("prices.earlier")}: ${num(mid(e))}${range} · ${t("prices.diff")} ${num((mid(p) ?? 0) - (mid(e) ?? 0))}`);
+    lines.push(`${t("prices.earlier")}: ${num(mid(e))}${range}`);
+    const quarter = Date.parse(p.end) - Date.parse(p.start) < 3600e3 ? ` (${t("prices.quarterVsHour")})` : "";
+    lines.push(`${t("prices.diff")} ${num((mid(p) ?? 0) - (mid(e) ?? 0))}${quarter}`);
+    if (e.issued_at) lines.push(`${t("prices.issued")} ${dayTime(e.issued_at)}`);
   }
   const b = p.total;
   if (total.value && b) {
@@ -216,11 +219,11 @@ const option = computed(() => {
     xAxis: timeAxis(th, (v) => dayTime(v)),
     yAxis: valueAxis(th, unit.value, (v) => num(v, 0)),
     series: [
-      { type: "line", data: withGaps(earlierLowRuns), stack: "earlierBand", symbol: "none", lineStyle: { opacity: 0 }, silent: true },
+      { type: "line", data: withGaps(earlierLowRuns), stack: "earlierBand", stackStrategy: "all", symbol: "none", lineStyle: { opacity: 0 }, silent: true },
       {
         type: "line",
         data: withGaps(earlierBandRuns),
-        stack: "earlierBand",
+        stack: "earlierBand", stackStrategy: "all",
         symbol: "none",
         lineStyle: { opacity: 0 },
         areaStyle: { color: orange, opacity: 0.1 },
@@ -235,11 +238,11 @@ const option = computed(() => {
         itemStyle: { color: orange },
         z: 1,
       },
-      { type: "line", data: withGaps(lowRuns), stack: "band", symbol: "none", lineStyle: { opacity: 0 }, silent: true, connectNulls: false },
+      { type: "line", data: withGaps(lowRuns), stack: "band", stackStrategy: "all", symbol: "none", lineStyle: { opacity: 0 }, silent: true, connectNulls: false },
       {
         type: "line",
         data: withGaps(bandRuns),
-        stack: "band",
+        stack: "band", stackStrategy: "all",
         symbol: "none",
         lineStyle: { opacity: 0 },
         areaStyle: { color: blue, opacity: 0.16 },
@@ -277,11 +280,11 @@ const option = computed(() => {
         lineStyle: { width: 2, color: blue, type: [6, 4] },
         itemStyle: { color: blue },
       },
-      { type: "line", data: withGaps(blockLowRuns), stack: "blockBand", symbol: "none", lineStyle: { opacity: 0 }, silent: true },
+      { type: "line", data: withGaps(blockLowRuns), stack: "blockBand", stackStrategy: "all", symbol: "none", lineStyle: { opacity: 0 }, silent: true },
       {
         type: "line",
         data: withGaps(blockBandRuns),
-        stack: "blockBand",
+        stack: "blockBand", stackStrategy: "all",
         symbol: "none",
         lineStyle: { opacity: 0 },
         areaStyle: { color: blue, opacity: 0.1 },

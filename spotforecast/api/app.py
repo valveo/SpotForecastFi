@@ -105,11 +105,15 @@ def day_ahead_items(forecasts: list[dict], confirmed: list[dict]) -> list[dict]:
     """
     if not confirmed:
         return []
-    start = min(r["valid_from"] for r in confirmed)
-    end = max(r["valid_to"] for r in confirmed)
+    periods = sorted((r["valid_from"], r["valid_to"]) for r in confirmed)
+
+    def overlaps(h_start: datetime, h_end: datetime) -> bool:
+        # A gap in the confirmed prices gets no overlay: only hours a confirmed period touches.
+        return any(s < h_end and e > h_start for s, e in periods)
+
     items = []
     for r in sorted(forecasts, key=lambda f: f["valid_from"]):
-        if r["lead_days"] != 1 or not start <= r["valid_from"] < end:
+        if r["lead_days"] != 1 or not overlaps(r["valid_from"], r["valid_from"] + timedelta(hours=1)):
             continue
         items.append(
             {
