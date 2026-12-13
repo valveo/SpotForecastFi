@@ -354,3 +354,30 @@ def test_serves_built_ui_or_explains(tmp_path, monkeypatch):
     assert client.get("/assets/index-abc.js").status_code == 200
     r = client.get("/settings", follow_redirects=False)
     assert r.status_code in (302, 307) and r.headers["location"].endswith("#/settings")
+
+
+def test_day_ahead_overlay_skips_hours_without_a_confirmed_price():
+    from spotforecast.api.app import day_ahead_items
+
+    t0 = datetime(2026, 12, 9, 0, tzinfo=UTC)
+    q = timedelta(minutes=15)
+    # Confirmed quarter-hours for 00:xx and 02:xx; hour 01 is missing in the source.
+    confirmed = [
+        {"valid_from": t0 + h * H + k * q, "valid_to": t0 + h * H + (k + 1) * q}
+        for h in (0, 2)
+        for k in range(4)
+    ]
+    forecasts = [
+        {
+            "lead_days": 1,
+            "valid_from": t0 + h * H,
+            "p10": 1.0,
+            "p50": 2.0,
+            "p90": 3.0,
+            "model_version": "m1",
+            "issued_at": t0 - timedelta(hours=12),
+        }
+        for h in range(3)
+    ]
+    starts = [i["start"] for i in day_ahead_items(forecasts, confirmed)]
+    assert starts == [(t0).isoformat(), (t0 + 2 * H).isoformat()]
