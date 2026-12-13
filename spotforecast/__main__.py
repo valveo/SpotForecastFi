@@ -424,7 +424,7 @@ def _forecaster_settings():
 def _correction_mode() -> str:
     from spotforecast.models.bias import MODES
 
-    mode = os.environ.get("LEVEL_CORRECTION_MODE", "shift").strip() or "shift"
+    mode = os.environ.get("LEVEL_CORRECTION_MODE", "linear").strip() or "linear"
     if mode not in MODES:
         raise ConfigError(f"LEVEL_CORRECTION_MODE must be one of {', '.join(MODES)}")
     return mode

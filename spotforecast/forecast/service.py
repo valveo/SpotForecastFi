@@ -51,7 +51,7 @@ class ForecasterSettings:
     # Level correction from each model's own recent D+1 errors (models/bias.py); 0 = off.
     level_correction_days: int = 14
     # "shift": subtract the mean recent error; "linear": also rescale (stretches peaks).
-    level_correction_mode: str = "shift"
+    level_correction_mode: str = "linear"
     # Hours over which the error on the last known hours fades out (0 = no anchoring).
     anchor_tau_hours: float = 0.0
 
