@@ -178,6 +178,20 @@ def test_metrics_counts_only_forecasts_from_before_the_auction(db):
     assert body["cheapest"]["days"] == 1
     assert client.get("/api/v1/metrics", params={"days": 0}).status_code == 422
 
+    # The price chart draws the same lead-1 forecast over the confirmed prices.
+    tl = client.get("/api/v1/timeline", params={"hours": 1, "past_hours": 48, "day_ahead": True}).json()
+    earlier = tl["day_ahead_forecast"]
+    assert len(earlier) == 24
+    assert (
+        earlier[0]["start"] == "2026-12-08T22:00:00+00:00"
+        and earlier[0]["end"] == "2026-12-08T23:00:00+00:00"
+    )
+    assert {e["price_snt_kwh"] for e in earlier} == {11.0}  # the 11:00 run, not the later one
+    assert earlier[0]["low_snt_kwh"] == 9.0 and earlier[0]["high_snt_kwh"] == 13.0
+    assert earlier[0]["issued_at"] == "2026-12-08T09:00:00+00:00"
+    plain = client.get("/api/v1/timeline", params={"hours": 1, "past_hours": 48}).json()
+    assert "day_ahead_forecast" not in plain
+
 
 @needs_db
 def test_tied_forecasts_do_not_depend_on_the_active_model(db):
