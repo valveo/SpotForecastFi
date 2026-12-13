@@ -97,6 +97,35 @@ def build_timeline(confirmed: list[dict], forecast: list[dict], now: datetime) -
     return items
 
 
+def day_ahead_items(forecasts: list[dict], confirmed: list[dict]) -> list[dict]:
+    """The lead-1 forecast (the newest run before the day-ahead auction) for confirmed hours.
+
+    This is the forecast a user saw when deciding, so it can be drawn over the confirmed
+    price to show how well it held. Hourly; only hours some confirmed price covers.
+    """
+    if not confirmed:
+        return []
+    start = min(r["valid_from"] for r in confirmed)
+    end = max(r["valid_to"] for r in confirmed)
+    items = []
+    for r in sorted(forecasts, key=lambda f: f["valid_from"]):
+        if r["lead_days"] != 1 or not start <= r["valid_from"] < end:
+            continue
+        items.append(
+            {
+                "start": _iso(r["valid_from"]),
+                "end": _iso(r["valid_from"] + timedelta(hours=1)),
+                "price_eur_mwh": r["p50"],
+                "price_snt_kwh": _snt(r["p50"]),
+                "low_snt_kwh": _snt(r["p10"]),
+                "high_snt_kwh": _snt(r["p90"]),
+                "model_version": r["model_version"],
+                "issued_at": _iso(r["issued_at"]),
+            }
+        )
+    return items
+
+
 def _ts(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
@@ -268,12 +297,18 @@ def create_app(
         start = now.replace(minute=0, second=0, microsecond=0)
         return now, start, start + timedelta(hours=hours)
 
-    def timeline_for(db: Engine, hours: int, past_hours: int = 0) -> tuple[datetime, list[dict]]:
+    def timeline_for(
+        db: Engine, hours: int, past_hours: int = 0, day_ahead: list[dict] | None = None
+    ) -> tuple[datetime, list[dict]]:
+        """Confirmed prices and newest forecasts; with `day_ahead` (a list to fill) also the
+        lead-1 forecast for the confirmed hours."""
         now, start, end = window(hours)
         start -= timedelta(hours=past_hours)
         with db.connect() as conn:
             confirmed = queries.confirmed_prices(conn, "FI", start, end)
             forecast = queries.latest_forecast(conn, start, end)
+            if day_ahead is not None:
+                day_ahead.extend(day_ahead_items(queries.lead_forecasts(conn, start, end), confirmed))
         return now, build_timeline(confirmed, forecast, now)
 
     def history_for(db: Engine, mode: str) -> ProfileHistory | None:
@@ -400,18 +435,31 @@ def create_app(
         hours: Annotated[int, Query(ge=1, le=168)] = 72,
         price_mode: PriceMode = "spot",
         past_hours: Annotated[int, Query(ge=0, le=48, description="also this many hours before now")] = 0,
+        day_ahead: Annotated[
+            bool,
+            Query(
+                description="add `day_ahead_forecast`: for confirmed hours, the forecast available "
+                "before the day-ahead auction (lead 1), to compare with the confirmed price"
+            ),
+        ] = False,
     ) -> dict:
-        _, items = timeline_for(db, hours, past_hours)
+        earlier: list[dict] | None = [] if day_ahead else None
+        _, items = timeline_for(db, hours, past_hours, earlier)
         history = history_for(db, price_mode)
         if history is not None:
             add_totals(items, history)
-        return {
+            if earlier:
+                add_totals(earlier, history)
+        body = {
             "area": "FI",
             "unit": unit(price_mode),
             "price_mode": price_mode,
             "tariff_profile": profile_info(history),
             "timeline": items,
         }
+        if earlier is not None:
+            body["day_ahead_forecast"] = earlier
+        return body
 
     @app.get("/api/v1/cheap-periods")
     def cheap_periods(

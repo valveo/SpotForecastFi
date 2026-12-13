@@ -33,7 +33,7 @@ const { data, error, loading, reload } = useData(
   async () => {
     const q = mode.value === "total" ? "&price_mode=total" : "";
     const [timeline, cheap, health] = await Promise.all([
-      api<Timeline>(`api/v1/timeline?hours=${HORIZON_HOURS}&past_hours=12${q}`),
+      api<Timeline>(`api/v1/timeline?hours=${HORIZON_HOURS}&past_hours=24&day_ahead=true${q}`),
       api<CheapPeriods>(`api/v1/cheap-periods?hours=${periodHours.value}&within=48&count=3${q}`),
       api<Health>("health").catch(() => null),
     ]);
@@ -97,6 +97,11 @@ const split = computed(() => {
   return splitHorizon(items.value, data.value?.loadedAt ?? Date.now(), timezone.value, mid, low, high);
 });
 const hourly = computed(() => split.value.hourly);
+// For confirmed hours: the forecast available before the day-ahead auction (lead 1),
+// i.e. what one saw when deciding, drawn over the confirmed price.
+const earlier = computed<TimelineItem[]>(() =>
+  (data.value?.timeline.day_ahead_forecast ?? []).map((p) => ({ ...p, state: "forecast" as const })),
+);
 const blocks = computed(() => split.value.blocks);
 const PART_LABEL = { night: "blocks.night", day: "blocks.day", evening: "blocks.evening" } as const;
 function blockLabel(b: Block): string {
@@ -133,13 +138,16 @@ const legend = computed(() => {
     { label: t("prices.legendForecast"), color: blue, kind: "dashed" as const },
     { label: t("prices.legendRange"), color: blue, kind: "area" as const },
     ...(blocks.value.length ? [{ label: t("blocks.legend"), color: blue, kind: "dotted" as const }] : []),
+    ...(earlier.value.length ? [{ label: t("prices.legendEarlier"), color: theme.value.series[1], kind: "line" as const }] : []),
     { label: t("prices.legendCheap"), color: theme.value.series[2], kind: "area" as const },
   ];
 });
 
-function tooltip(params: { value: [number, number] }[] | { value: [number, number] }): string {
+type TipParam = { value: [number, number]; axisValue?: number };
+function tooltip(params: TipParam[] | TipParam): string {
   const list = Array.isArray(params) ? params : [params];
-  const tt = list[0]?.value[0];
+  // The pointer's time; the first series' nearest point can be far off when it has no data here.
+  const tt = list[0]?.axisValue ?? list[0]?.value[0];
   if (tt === undefined) return "";
   const blk = at(blocks.value, tt);
   if (blk) {
@@ -154,6 +162,13 @@ function tooltip(params: { value: [number, number] }[] | { value: [number, numbe
   const lo = low(p);
   const hi = high(p);
   if (lo !== null && hi !== null) lines.push(`${t("col.range")} ${num(lo)}…${num(hi)}`);
+  const e = p.state === "confirmed" ? at(earlier.value, tt) : undefined;
+  if (e && mid(e) !== null) {
+    const elo = low(e);
+    const ehi = high(e);
+    const range = elo !== null && ehi !== null ? ` (${num(elo)}…${num(ehi)})` : "";
+    lines.push(`${t("prices.earlier")}: ${num(mid(e))}${range} · ${t("prices.diff")} ${num((mid(p) ?? 0) - (mid(e) ?? 0))}`);
+  }
   const b = p.total;
   if (total.value && b) {
     lines.push(
@@ -186,6 +201,14 @@ const option = computed(() => {
   const blockLowRuns = steps(blocks.value, (b) => (b.low !== null && b.high !== null ? b.low : null));
   const blockBandRuns = steps(blocks.value, (b) => (b.low !== null && b.high !== null ? b.high - b.low : null));
   const firstBlock = blocks.value[0];
+  const [, orange] = th.series;
+  const earlierRuns = steps(earlier.value, mid);
+  const earlierLowRuns = steps(earlier.value, (p) => (low(p) !== null && high(p) !== null ? low(p) : null));
+  const earlierBandRuns = steps(earlier.value, (p) => {
+    const lo = low(p);
+    const hi = high(p);
+    return lo !== null && hi !== null ? hi - lo : null;
+  });
   const best = periods.value[0];
   return {
     ...baseOption(th),
@@ -193,6 +216,25 @@ const option = computed(() => {
     xAxis: timeAxis(th, (v) => dayTime(v)),
     yAxis: valueAxis(th, unit.value, (v) => num(v, 0)),
     series: [
+      { type: "line", data: withGaps(earlierLowRuns), stack: "earlierBand", symbol: "none", lineStyle: { opacity: 0 }, silent: true },
+      {
+        type: "line",
+        data: withGaps(earlierBandRuns),
+        stack: "earlierBand",
+        symbol: "none",
+        lineStyle: { opacity: 0 },
+        areaStyle: { color: orange, opacity: 0.1 },
+        silent: true,
+      },
+      {
+        type: "line",
+        name: t("prices.legendEarlier"),
+        data: withGaps(earlierRuns),
+        symbol: "none",
+        lineStyle: { width: 1.5, color: orange, opacity: 0.9 },
+        itemStyle: { color: orange },
+        z: 1,
+      },
       { type: "line", data: withGaps(lowRuns), stack: "band", symbol: "none", lineStyle: { opacity: 0 }, silent: true, connectNulls: false },
       {
         type: "line",

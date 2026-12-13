@@ -43,6 +43,8 @@ export interface Timeline {
   price_mode: PriceMode;
   tariff_profile: ProfileInfo | null;
   timeline: TimelineItem[];
+  /** With day_ahead=true: the lead-1 forecast for confirmed hours (no `state`). */
+  day_ahead_forecast?: Omit<TimelineItem, "state">[];
 }
 
 export interface CheapPeriod {
