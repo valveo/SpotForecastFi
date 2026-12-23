@@ -210,3 +210,39 @@ def test_cheapest_periods_weighted_and_non_overlapping():
     periods = cheapest_periods(tl, 3, 2)
     assert [p["mean_price_eur_mwh"] for p in periods] == [10.0, 20.0]
     assert np.isclose(periods[0]["mean_price_snt_kwh"], 1.0)
+
+
+def test_cheapest_period_endpoints_do_not_start_in_the_past(monkeypatch):
+    from contextlib import contextmanager
+    from datetime import UTC
+
+    from fastapi.testclient import TestClient
+
+    from spotforecast.api import app as app_mod
+
+    now = datetime(2026, 12, 22, 10, 7, tzinfo=UTC)
+    base = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
+    price_rows = [
+        {
+            "valid_from": base + timedelta(minutes=15 * i),
+            "valid_to": base + timedelta(minutes=15 * (i + 1)),
+            "price_eur_mwh": 0.0 if i < 3 else 100.0,
+            "source": "entsoe",
+        }
+        for i in range(16)
+    ]
+
+    class FakeDb:
+        @contextmanager
+        def connect(self):
+            yield object()
+
+    monkeypatch.setattr(app_mod.queries, "confirmed_prices", lambda _conn, _a, _s, _e: price_rows)
+    monkeypatch.setattr(app_mod.queries, "latest_forecast", lambda _conn, _s, _e: [])
+    client = TestClient(app_mod.create_app(FakeDb(), clock=lambda: now))
+
+    cp = client.get("/api/v1/cheap-periods", params={"hours": 1, "within": 4, "count": 1}).json()
+    assert pd.Timestamp(cp["periods"][0]["start"]) >= pd.Timestamp(now)
+
+    ha = client.get("/api/v1/ha/sensor", params={"hours": 1}).json()
+    assert pd.Timestamp(ha["cheapest_start"]) >= pd.Timestamp(now)

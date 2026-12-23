@@ -473,15 +473,16 @@ def create_app(
         count: Annotated[int, Query(ge=1, le=10)] = 3,
         price_mode: PriceMode = "spot",
     ) -> dict:
-        _, items = timeline_for(db, within)
+        now, items = timeline_for(db, within)
         history = history_for(db, price_mode)
+        upcoming = [i for i in items if _ts(i["start"]) >= now]
         return {
             "hours": hours,
             "within_hours": within,
             "price_mode": price_mode,
             "unit": unit(price_mode),
             "tariff_profile": profile_info(history),
-            "periods": cheapest_periods(items, hours, count, history),
+            "periods": cheapest_periods(upcoming, hours, count, history),
         }
 
     @app.get("/api/v1/ha/sensor")
@@ -503,7 +504,8 @@ def create_app(
             return None if item["total"] is None else item["total"]["total_gross"]
 
         current = next((i for i in items if _ts(i["start"]) <= now < _ts(i["end"])), None)
-        cheapest = cheapest_periods(items, hours, 1, history)
+        upcoming = [i for i in items if _ts(i["start"]) >= now]
+        cheapest = cheapest_periods(upcoming, hours, 1, history)
         price = None if current is None else price_of(current)
         return {
             "state": None if price is None else round(price, 3),
