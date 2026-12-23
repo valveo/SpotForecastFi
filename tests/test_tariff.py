@@ -239,6 +239,39 @@ def test_tariff_profile_api(db):
     assert off.put("/api/v1/tariff-profile", json=body, headers=auth).status_code == 403
 
 
+@needs_db
+def test_cheap_periods_and_ha_sensor_never_start_in_the_past(db):
+    # Issue #87: clock 10:07 UTC, quarter-hours from 10:00; the first three are free.
+    now = utc("2026-12-22T10:07:00")
+    start = utc("2026-12-22T10:00:00")
+    rows = [{"f": start + timedelta(minutes=15 * i), "p": 0.0 if i < 3 else 100.0} for i in range(16)]
+    with db.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO market_prices(area, valid_from, valid_to, price_eur_mwh, received_at, source) "
+                "VALUES ('FI', :f, :f + interval '15 minutes', :p, now(), 'entsoe')"
+            ),
+            rows,
+        )
+        store.save(conn, profile().data, now - timedelta(days=1))
+    client = TestClient(create_app(db, clock=lambda: now))
+    for mode in ("spot", "total"):
+        (period,) = client.get(
+            "/api/v1/cheap-periods", params={"hours": 3, "within": 4, "count": 1, "price_mode": mode}
+        ).json()["periods"]
+        assert period["start"] == "2026-12-22T10:15:00+00:00", mode
+        assert period["end"] == "2026-12-22T13:15:00+00:00", mode
+        ha = client.get("/api/v1/ha/sensor", params={"hours": 3, "price_mode": mode}).json()
+        assert ha["cheapest_start"] == "2026-12-22T10:15:00+00:00", mode
+        assert ha["price_state"] == "confirmed"
+    spot = client.get("/api/v1/ha/sensor", params={"hours": 3}).json()
+    assert spot["state"] == 0.0  # the current price is still the running 10:00 quarter
+    assert spot["cheapest_mean"] == pytest.approx(25 / 3)
+    # No complete window from now on: nothing rather than a past one.
+    none = client.get("/api/v1/cheap-periods", params={"hours": 4, "within": 4}).json()["periods"]
+    assert none == []
+
+
 def test_dated_vat_rates_and_finnish_defaults():
     table = DatedRates(default_vat_rows())
     hel = _hel()
