@@ -157,12 +157,18 @@ def price_segments(items: list[dict], history: ProfileHistory | None = None) -> 
 
 
 def cheapest_periods(
-    timeline: list[dict], hours: int, count: int = 3, history: ProfileHistory | None = None
+    timeline: list[dict],
+    hours: int,
+    count: int = 3,
+    history: ProfileHistory | None = None,
+    not_before: datetime | None = None,
 ) -> list[dict]:
     """Cheapest contiguous windows of `hours`, weighted by time; non-overlapping, best first.
 
     With a price profile the comparison uses the total price with VAT, so a window that
-    crosses a transfer tariff boundary is priced piece by piece.
+    crosses a transfer tariff boundary is priced piece by piece. With `not_before` (now),
+    a window may not start before it: the interval running now stays in the timeline but
+    is never a start, so a consumer can always use the whole window at its price.
     """
     segments = price_segments(timeline, history)
     if not segments:
@@ -173,8 +179,11 @@ def cheapest_periods(
         pd.to_datetime(frame["end"], utc=True),
     )
     width = pd.Timedelta(hours=hours)
+    earliest = None if not_before is None else pd.Timestamp(not_before)
     candidates = []
     for start in frame["start"].drop_duplicates():
+        if earliest is not None and start < earliest:
+            continue
         end = start + width
         part = frame[(frame["start"] < end) & (frame["end"] > start)]
         covered = (part["end"].clip(upper=end) - part["start"].clip(lower=start)).dt.total_seconds()
@@ -473,7 +482,7 @@ def create_app(
         count: Annotated[int, Query(ge=1, le=10)] = 3,
         price_mode: PriceMode = "spot",
     ) -> dict:
-        _, items = timeline_for(db, within)
+        now, items = timeline_for(db, within)
         history = history_for(db, price_mode)
         return {
             "hours": hours,
@@ -481,7 +490,7 @@ def create_app(
             "price_mode": price_mode,
             "unit": unit(price_mode),
             "tariff_profile": profile_info(history),
-            "periods": cheapest_periods(items, hours, count, history),
+            "periods": cheapest_periods(items, hours, count, history, not_before=now),
         }
 
     @app.get("/api/v1/ha/sensor")
@@ -503,7 +512,7 @@ def create_app(
             return None if item["total"] is None else item["total"]["total_gross"]
 
         current = next((i for i in items if _ts(i["start"]) <= now < _ts(i["end"])), None)
-        cheapest = cheapest_periods(items, hours, 1, history)
+        cheapest = cheapest_periods(items, hours, 1, history, not_before=now)
         price = None if current is None else price_of(current)
         return {
             "state": None if price is None else round(price, 3),

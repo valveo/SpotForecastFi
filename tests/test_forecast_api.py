@@ -210,3 +210,31 @@ def test_cheapest_periods_weighted_and_non_overlapping():
     periods = cheapest_periods(tl, 3, 2)
     assert [p["mean_price_eur_mwh"] for p in periods] == [10.0, 20.0]
     assert np.isclose(periods[0]["mean_price_snt_kwh"], 1.0)
+
+
+def _quarters(start: pd.Timestamp, prices: list[float]) -> list[dict]:
+    return [
+        {
+            "start": (start + pd.Timedelta(minutes=15 * i)).isoformat(),
+            "end": (start + pd.Timedelta(minutes=15 * (i + 1))).isoformat(),
+            "price_eur_mwh": p,
+            "state": "confirmed",
+        }
+        for i, p in enumerate(prices)
+    ]
+
+
+def test_cheapest_period_does_not_start_in_the_past():
+    # Issue #87: at 10:07 the 10:00 quarter is running; a window may not start there.
+    start = pd.Timestamp("2026-12-22T10:00Z")
+    tl = _quarters(start, [0.0] * 3 + [100.0] * 13)
+    assert cheapest_periods(tl, 3, 1)[0]["start"] == "2026-12-22T10:00:00+00:00"  # no `not_before`
+    (period,) = cheapest_periods(tl, 3, 1, not_before=datetime(2026, 12, 22, 10, 7, tzinfo=UTC))
+    assert period["start"] == "2026-12-22T10:15:00+00:00"
+    assert period["end"] == "2026-12-22T13:15:00+00:00"
+    assert period["mean_price_snt_kwh"] == pytest.approx(25 / 3)
+    # A start exactly at now is still eligible.
+    (at_now,) = cheapest_periods(tl, 3, 1, not_before=datetime(2026, 12, 22, 10, 0, tzinfo=UTC))
+    assert at_now["start"] == "2026-12-22T10:00:00+00:00"
+    # No complete future window: nothing, rather than a past or partial one.
+    assert cheapest_periods(tl, 4, 1, not_before=datetime(2026, 12, 22, 10, 7, tzinfo=UTC)) == []
