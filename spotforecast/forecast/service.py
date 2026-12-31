@@ -27,7 +27,7 @@ from spotforecast.db.models import ModelVersion, PriceForecast
 from spotforecast.evaluation.acceptance import accepted_offsets
 from spotforecast.evaluation.data import load_feature_data
 from spotforecast.features.weather_model import FeatureData, build_features
-from spotforecast.models.baselines import median_4_weeks, same_hour_last_week
+from spotforecast.models.baselines import known_prices, median_4_weeks, same_hour_last_week
 from spotforecast.models.bias import recent_calibration
 from spotforecast.models.release import RELEASE_DIR_PREFIX, RELEASE_INFO, release_dirs
 from spotforecast.models.weather_model import MANIFEST_FILE, ModelError, WeatherModel, has_weather
@@ -54,6 +54,8 @@ class ForecasterSettings:
     level_correction_mode: str = "linear"
     # Hours over which the error on the last known hours fades out (0 = no anchoring).
     anchor_tau_hours: float = 0.0
+    # Start from the last confirmed price, fading over this many hours; 0 = off.
+    continuity_tau_hours: float = 0.0
 
 
 def _local_order(directory: Path) -> tuple[int, str]:
@@ -209,12 +211,17 @@ def forecast_frame(
     correction_days: int = 0,
     correction_mode: str = "shift",
     anchor_tau: float = 0.0,
+    continuity_tau: float = 0.0,
+    confirmed_until: pd.Timestamp | None = None,
 ) -> tuple[pd.DataFrame, str]:
     """p10/p50/p90/status/version per hour, and the primary version (the one for D+1).
 
     `model` is one model or a lead day -> model mapping (see assign_models). `hours` is
     the baseline horizon (72 h); hours beyond it that a model covers (accepted lead day,
-    weather available) are added.
+    weather available) are added. `confirmed_until` is the end of the prices actually
+    received, for the continuity start only: the live forecaster has them some time before
+    the conservative publication time that `known_prices` applies. Without it (hindcasts)
+    that rule holds here too.
     """
     if isinstance(model, WeatherModel):
         by_offset = {o: model for o in model_offsets(model)}
@@ -288,9 +295,38 @@ def forecast_frame(
         out = out[out.index.isin(hours) | out.index.isin(predicted)]
     out.loc[out["p50"].isna(), "status"] = "unavailable"
     out.loc[out["status"] != "ok", "version"] = BASELINE_VERSION
+    known = known_prices(fi, now)
+    if confirmed_until is not None and not fi.empty:
+        known = fi[fi.index < confirmed_until]
+    out.attrs["continuity_gap"] = continuity(out, known, continuity_tau)
     out.attrs["level_shift"] = shifts
     out.attrs["band_adjust"] = bands
     return out, primary
+
+
+def continuity(frame: pd.DataFrame, known: pd.Series, tau: float) -> float | None:
+    """Start the forecast from the last confirmed price, in place.
+
+    When the first forecast hour directly follows the last known price, the gap between
+    the two is added to p10/p50/p90 with weight exp(-hours from the first forecast hour /
+    tau), so the forecast continues from the confirmed level and returns to the model's
+    own level over the next hours. Returns the gap (EUR/MWh), or None when not applied.
+    """
+    if tau <= 0 or known.empty:
+        return None
+    forecast = frame.index[frame["p50"].notna()]
+    if not len(forecast):
+        return None
+    first = forecast.min()
+    last_known = known.index.max()
+    if first != last_known + pd.Timedelta(hours=1) or not np.isfinite(known.iloc[-1]):
+        return None
+    gap = float(known.iloc[-1]) - float(frame.at[first, "p50"])
+    ahead = ((frame.index - first) / pd.Timedelta(hours=1)).to_numpy(dtype=float)
+    weight = np.where(ahead >= 0, np.exp(-np.maximum(ahead, 0) / tau), 0.0)
+    for col in ("p10", "p50", "p90"):
+        frame[col] = frame[col] + gap * weight
+    return round(gap, 2)
 
 
 def _ensure_version(conn, version: str, model: WeatherModel | None, activate: bool = True) -> None:
@@ -369,7 +405,14 @@ def run_once(engine: Engine, settings: ForecasterSettings, now: datetime | None 
         settings.level_correction_days,
         settings.level_correction_mode,
         settings.anchor_tau_hours,
+        settings.continuity_tau_hours,
+        confirmed_until=_utc(pd.Timestamp(confirmed_until)) if confirmed_until else None,
     )
+    if frame.attrs.get("continuity_gap") is not None:
+        log.info(
+            "continuity: started from the last confirmed price (gap %s EUR/MWh)",
+            frame.attrs["continuity_gap"],
+        )
     if frame.attrs.get("level_shift"):
         log.info(
             "level correction (%s; shift EUR/MWh, or (scale, shift)) by model: %s",

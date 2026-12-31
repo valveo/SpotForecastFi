@@ -337,6 +337,16 @@ removes the step at the boundary between confirmed prices and the forecast when 
 level has just moved. `train` reports anchors of 6 and 24 hours (`start_mae` = error
 on the first six hours of the day).
 
+`LEVEL_CONTINUITY_HOURS` (default `0`, off) starts the forecast from the last confirmed
+price itself. When the first forecast hour directly follows the last known price, the
+gap between that price and the forecast's first hour is added to P10/P50/P90 with weight
+`exp(-hours / LEVEL_CONTINUITY_HOURS)`, so the chart has no step at the boundary and the
+forecast returns to the model's level over the next hours. It is applied after the level
+correction and the anchor above, and the forecaster logs the gap it used.
+The live forecaster uses the prices it has actually received, so the forecast follows
+them from the first run after they arrive; training, backtests and all other parts of the
+forecast still treat them as known only from 14:30 Finnish time.
+
 The web UI (Finnish or English, following the browser; switch at the top right) has five views:
 
 - **Prices**: confirmed prices and the 72 h forecast with its P10–P90 range, the price now,
@@ -494,6 +504,7 @@ See [.env.example](.env.example) for every setting with its default. The main on
 | `LEVEL_CORRECTION_DAYS` | Forecaster level correction window in days, `0` = off (default 14) |
 | `LEVEL_CORRECTION_MODE` | `linear` (default, also rescales peaks) or `shift` |
 | `LEVEL_ANCHOR_HOURS` | Fade-out of the anchor to the latest known prices in hours, `0` = off |
+| `LEVEL_CONTINUITY_HOURS` | Fade-out of the start from the last confirmed price in hours, `0` = off |
 | `ARCHIVE_DATASETS`, `ARCHIVE_INTERVAL_MINUTES`, `ARCHIVE_RETENTION_DAYS` | Fingrid archive; retention 0 keeps everything (keep it at 0 until the data has been imported into the database) |
 
 Each container gets only the settings and secrets it needs. `docker-compose.yml`
