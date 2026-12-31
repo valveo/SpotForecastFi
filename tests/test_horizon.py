@@ -367,3 +367,20 @@ def test_continuity_needs_the_forecast_to_follow_the_last_known_hour():
         service.continuity(frame, pd.Series([80.0], index=[hours[0] - pd.Timedelta(hours=1)]), tau=0) is None
     )
     assert (frame["p50"] == 50.0).all()
+
+
+def test_continuity_keeps_the_publication_rule_unless_told_what_was_received():
+    idx = pd.date_range("2026-11-01T22:00Z", "2026-12-30T22:00Z", freq="h", inclusive="left")
+    fi = pd.Series(50.0, index=idx)
+    fi.iloc[-1] = 90.0
+    data = FeatureData(prices={"FI": fi}, weather=pd.DataFrame(), locations=())
+    now = pd.Timestamp("2026-12-29T12:07Z")  # 14:07 in Finland, before the 14:30 rule
+    end = idx[-1] + pd.Timedelta(hours=1)
+    hours = service.target_hours(end, now, 72)
+    hindcast, _ = service.forecast_frame(data, None, now, hours, continuity_tau=12)
+    assert hindcast.attrs["continuity_gap"] is None
+    live, _ = service.forecast_frame(data, None, now, hours, continuity_tau=12, confirmed_until=end)
+    assert live.attrs["continuity_gap"] == 40.0 and live["p50"].iloc[0] == 90.0
+    # Only the start changes: later hours differ by the fading gap alone.
+    weight = np.exp(-np.arange(len(hours)) / 12)
+    assert np.allclose(live["p50"] - hindcast["p50"], 40.0 * weight)

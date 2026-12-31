@@ -238,3 +238,23 @@ def test_cheapest_period_does_not_start_in_the_past():
     assert at_now["start"] == "2026-12-22T10:00:00+00:00"
     # No complete future window: nothing, rather than a past or partial one.
     assert cheapest_periods(tl, 4, 1, not_before=datetime(2026, 12, 22, 10, 7, tzinfo=UTC)) == []
+
+
+@needs_db
+def test_continuity_uses_new_prices_before_the_conservative_publication_time(seeded, tmp_path):
+    db, prices, _ = seeded
+    # 14:07 in Finland: tomorrow's prices are in, although backtests count on them from 14:30.
+    now = datetime(2025, 12, 10, 12, 7, tzinfo=UTC)
+    end = pd.Timestamp("2025-12-11T22:00Z")
+    fi = prices["FI"]
+    tomorrow = fi[(fi.index >= pd.Timestamp("2025-12-10T22:00Z")) & (fi.index < end)]
+    with db.begin() as conn:
+        _insert_prices(conn, {"FI": tomorrow}, end, end)  # hourly rows
+    settings = service.ForecasterSettings(models_dir=tmp_path, locations=LOCS, continuity_tau_hours=12)
+    service.run_once(db, settings, now)
+    with db.connect() as conn:
+        first = conn.execute(
+            text("SELECT valid_from, p50 FROM price_forecasts ORDER BY valid_from LIMIT 1")
+        ).one()
+    assert first.valid_from == end
+    assert float(first.p50) == pytest.approx(float(tomorrow.iloc[-1]), abs=0.01)

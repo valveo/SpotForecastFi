@@ -212,12 +212,16 @@ def forecast_frame(
     correction_mode: str = "shift",
     anchor_tau: float = 0.0,
     continuity_tau: float = 0.0,
+    confirmed_until: pd.Timestamp | None = None,
 ) -> tuple[pd.DataFrame, str]:
     """p10/p50/p90/status/version per hour, and the primary version (the one for D+1).
 
     `model` is one model or a lead day -> model mapping (see assign_models). `hours` is
     the baseline horizon (72 h); hours beyond it that a model covers (accepted lead day,
-    weather available) are added.
+    weather available) are added. `confirmed_until` is the end of the prices actually
+    received, for the continuity start only: the live forecaster has them some time before
+    the conservative publication time that `known_prices` applies. Without it (hindcasts)
+    that rule holds here too.
     """
     if isinstance(model, WeatherModel):
         by_offset = {o: model for o in model_offsets(model)}
@@ -291,7 +295,10 @@ def forecast_frame(
         out = out[out.index.isin(hours) | out.index.isin(predicted)]
     out.loc[out["p50"].isna(), "status"] = "unavailable"
     out.loc[out["status"] != "ok", "version"] = BASELINE_VERSION
-    out.attrs["continuity_gap"] = continuity(out, known_prices(fi, now), continuity_tau)
+    known = known_prices(fi, now)
+    if confirmed_until is not None and not fi.empty:
+        known = fi[fi.index < confirmed_until]
+    out.attrs["continuity_gap"] = continuity(out, known, continuity_tau)
     out.attrs["level_shift"] = shifts
     out.attrs["band_adjust"] = bands
     return out, primary
@@ -399,6 +406,7 @@ def run_once(engine: Engine, settings: ForecasterSettings, now: datetime | None 
         settings.level_correction_mode,
         settings.anchor_tau_hours,
         settings.continuity_tau_hours,
+        confirmed_until=_utc(pd.Timestamp(confirmed_until)) if confirmed_until else None,
     )
     if frame.attrs.get("continuity_gap") is not None:
         log.info(

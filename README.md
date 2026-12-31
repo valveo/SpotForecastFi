@@ -343,6 +343,9 @@ gap between that price and the forecast's first hour is added to P10/P50/P90 wit
 `exp(-hours / LEVEL_CONTINUITY_HOURS)`, so the chart has no step at the boundary and the
 forecast returns to the model's level over the next hours. It is applied after the level
 correction and the anchor above, and the forecaster logs the gap it used.
+The live forecaster uses the prices it has actually received, so the forecast follows
+them from the first run after they arrive; training, backtests and all other parts of the
+forecast still treat them as known only from 14:30 Finnish time.
 
 The web UI (Finnish or English, following the browser; switch at the top right) has five views:
 
