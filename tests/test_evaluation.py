@@ -343,6 +343,6 @@ def test_load_weather_streams_in_chunks_with_categoricals(db, monkeypatch):
     assert isinstance(w["location"].dtype, pd.CategoricalDtype) and str(w["issued_at"].dtype).endswith("UTC]")
     fd = FeatureData(prices={}, weather=w, locations=("Helsinki", "Oulu"))
     run = pd.Timestamp("2025-01-02T00:00Z")
-    table = fd._by_run[run]
+    table = fd.run_table(run, run + pd.Timedelta(hours=6))
     assert table.loc[run + pd.Timedelta(hours=3), ("wind", "Oulu")] == 1003
     assert fd.weather.empty and fd.has_weather

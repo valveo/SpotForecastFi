@@ -53,6 +53,10 @@ from spotforecast.ingest.prices import store_prices
 
 log = logging.getLogger(__name__)
 HELSINKI = ZoneInfo("Europe/Helsinki")
+# How often an incompletely published weather run is fetched again: hourly, as each fetch
+# costs about one Open-Meteo call per location. A little under an hour, because the last
+# fetch finished some seconds after its cycle began.
+WEATHER_REFETCH_INTERVAL = timedelta(minutes=55)
 
 # How old a source's last successful fetch may be before it counts as stale.
 MAX_AGE = {
@@ -332,7 +336,7 @@ class Collector:
         )
 
     def fetch_weather_run(self, run: datetime, live: bool) -> int:
-        """Fetch one model run unless it is already stored. Returns rows written."""
+        """Fetch what is missing of one model run, if anything. Returns rows written."""
         if self.weather is None:
             return 0
         s = self.settings
@@ -340,6 +344,7 @@ class Collector:
             missing = weather_ingest.missing_pairs(
                 conn, s.weather_model, run, (loc.name for loc in s.weather_locations), s.weather_variables
             )
+            until = weather_ingest.stored_until(conn, s.weather_model, run)
         if not missing:
             return 0
         # Request only what is missing, e.g. a location added after the run was first fetched.
@@ -347,9 +352,7 @@ class Collector:
         variables = tuple(v for v in s.weather_variables if any(v == m[1] for m in missing))
         self.weather_requests += 1
         response = self.weather.run(run, locations, variables, s.weather_model)
-        response = replace(
-            response, values=[v for v in response.values if (v.location, v.variable) in missing]
-        )
+        response = replace(response, values=weather_ingest.new_values(response.values, missing, until))
         raw_store.write_raw(
             s.raw_dir,
             source="open-meteo",
@@ -364,14 +367,39 @@ class Collector:
             return weather_ingest.store_run(conn, response, live=live, publish_delay=s.weather_publish_delay)
 
     def fetch_latest_weather(self, now: datetime) -> int:
-        """Newest run that should be published; fall back one cycle if it is late."""
-        run = latest_available_run(now, self.settings.weather_publish_delay)
-        for candidate in (run, run - timedelta(hours=6)):
+        """Newest run that should be published, falling back one cycle if it is late.
+
+        Runs of the last day that were stored while still being published are then
+        fetched again, once per WEATHER_REFETCH_INTERVAL each, until complete.
+        """
+        newest = latest_available_run(now, self.settings.weather_publish_delay)
+        rows = 0
+        for run in (newest, newest - timedelta(hours=6)):
+            if self._weather_fetched_at(run) is not None:
+                break  # stored; completing it is handled below
             try:
-                return self.fetch_weather_run(candidate, live=True)
+                rows += self.fetch_weather_run(run, live=True)
+                break
             except RunNotAvailableError as exc:
                 log.info("weather run not available yet: %s", exc)
-        return 0
+        run = newest
+        while now - run <= weather_ingest.SETTLED_AGE + WEATHER_REFETCH_INTERVAL:
+            fetched_at = self._weather_fetched_at(run)
+            if fetched_at is not None and now - fetched_at >= WEATHER_REFETCH_INTERVAL:
+                try:
+                    added = self.fetch_weather_run(run, live=True)
+                except RunNotAvailableError as exc:
+                    log.info("weather run not available now: %s", exc)
+                else:
+                    if added:
+                        log.info("weather run %s: %d later value(s)", run.isoformat(), added)
+                    rows += added
+            run -= timedelta(hours=6)
+        return rows
+
+    def _weather_fetched_at(self, run: datetime) -> datetime | None:
+        with self.engine.connect() as conn:
+            return weather_ingest.last_fetched(conn, self.settings.weather_model, run)
 
     def enabled(self) -> dict[str, bool]:
         return {

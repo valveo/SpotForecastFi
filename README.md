@@ -175,6 +175,11 @@ Weather history comes from Open-Meteo Single Runs (ECMWF IFS from 14 Mar 2024), 
 an availability time of initialisation + 6 h, so backtests only see runs that were
 published by the decision time. Live runs use their real fetch time instead.
 
+Open-Meteo serves a run while its far hours are still arriving. The collector therefore
+fetches a run that came back short again, about once an hour until it is complete or a
+day old, and stores the added hours with their own fetch time. `backfill` likewise
+completes runs that were last fetched within a day of their initialisation.
+
 Generation unit outages (for example Olkiluoto and Loviisa nuclear units) keep every
 revision of every message with its creation time, so a backtest sees only the outage
 information that had been published by the decision time.

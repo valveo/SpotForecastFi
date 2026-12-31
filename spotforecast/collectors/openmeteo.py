@@ -26,8 +26,8 @@ log = logging.getLogger(__name__)
 SINGLE_RUNS_URL = "https://single-runs-api.open-meteo.com/v1/forecast"
 DEFAULT_MODEL = "ecmwf_ifs"
 # 144 h covers all of D+5 from a 00 UTC run (the 5-day forecast). It costs no more of
-# the Open-Meteo quota than 120 h (one call per location up to two weeks). Shorter runs
-# (ECMWF 06/18 UTC) simply return nulls past their end. Runs stored before were 120 h.
+# the Open-Meteo quota than 120 h (one call per location up to two weeks). Hours past a
+# run's end, or not published yet, are null. Runs stored before were 120 h.
 FORECAST_HOURS = 144
 DEFAULT_VARIABLES = ("temperature_2m", "wind_speed_100m", "shortwave_radiation", "cloud_cover")
 # Hourly values that describe the hour before their timestamp (means or sums).
@@ -140,6 +140,12 @@ def run_times(start: datetime, end: datetime, hours: tuple[int, ...]) -> list[da
         runs.extend(day.replace(hour=h) for h in sorted(hours) if start <= day.replace(hour=h) < end)
         day += timedelta(days=1)
     return runs
+
+
+def last_valid_from(run: datetime, variable: str, forecast_hours: int = FORECAST_HOURS) -> datetime:
+    """Start of the last hour a complete response of this length covers for a variable."""
+    shift = 1 if variable in PRECEDING_HOUR else 0
+    return run + timedelta(hours=forecast_hours - 1 - shift)
 
 
 def latest_available_run(now: datetime, publish_delay: timedelta, cycle_hours: int = 6) -> datetime:

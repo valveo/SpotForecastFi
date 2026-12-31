@@ -408,3 +408,124 @@ def test_client_requests_the_exact_endpoint_path(endpoint):
     client = OpenMeteoClient(endpoint, transport=httpx.MockTransport(handler_for(seen)), sleep=lambda s: None)
     client.run(datetime(2026, 12, 10, tzinfo=UTC), LOCS, VARS)
     assert str(seen[0].url).split("?")[0] == endpoint  # no trailing slash
+
+
+def publishing_handler(clock, seen, full_after=timedelta(hours=8), partial_hours=72, final_hours=144):
+    """A run whose hours past partial_hours are null until it is full_after old."""
+
+    def handler(request):
+        params = request.url.params
+        run = datetime.fromisoformat(params["run"]).replace(tzinfo=UTC)
+        seen.append(params["run"])
+        ready = final_hours if clock() - run >= full_after else partial_hours
+        variables = params["hourly"].split(",")
+        hours = range(int(params["forecast_hours"]))
+        item = {
+            "utc_offset_seconds": 0,
+            "hourly_units": {"time": "iso8601", **{v: "x" for v in variables}},
+            "hourly": {
+                "time": [(run + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M") for h in hours],
+                **{v: [float(h) if h < ready else None for h in hours] for v in variables},
+            },
+        }
+        return httpx.Response(200, json=[item] * len(params["latitude"].split(",")))
+
+    return handler
+
+
+def _publishing_collector(db, tmp_path, clock, seen, **kw):
+    collector = _collector(db, tmp_path, httpx.MockTransport(publishing_handler(clock, seen, **kw)))
+    collector.weather._now = clock
+    return collector
+
+
+def _run_live(collector, clock, until, step=timedelta(minutes=15)):
+    while clock.now < until:
+        collector.fetch_latest_weather(clock.now)
+        clock.now += step
+
+
+RUN = datetime(2026, 12, 10, 0, tzinfo=UTC)
+
+
+@needs_db
+def test_live_run_stored_while_publishing_is_completed(db, tmp_path):
+    from spotforecast.evaluation.data import load_feature_data
+
+    seen = []
+    clock = FakeClock(RUN + timedelta(hours=6))
+    collector = _publishing_collector(db, tmp_path, clock, seen)
+    _run_live(collector, clock, RUN + timedelta(hours=12))
+    # At 6 h (72 h ready), 7 h (still 72 h) and 8 h (complete); no more after that.
+    assert seen == ["2026-12-10T00:00"] * 3
+    with db.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT metric, count(*), count(DISTINCT valid_from), max(valid_from) FROM input_forecasts "
+                "WHERE value IS NOT NULL AND area = 'oulu' GROUP BY 1 ORDER BY 1"
+            )
+        ).all()
+        first = conn.execute(text("SELECT count(*) FROM input_forecasts WHERE run_id = 1")).scalar_one()
+    # Each hour once, to the end of the run; the first fetch is left as it was.
+    assert [tuple(r) for r in rows] == [
+        ("shortwave_radiation", 144, 144, RUN + timedelta(hours=142)),
+        ("temperature_2m", 144, 144, RUN + timedelta(hours=143)),
+    ]
+    assert first == 2 * 2 * 144
+
+    # Point in time: a decision before the later fetch sees only what was out by then.
+    data = load_feature_data(db, ("helsinki", "oulu"))
+    for decision_age, last_hour in ((7.5, 71), (8, 143)):
+        table = data.run_table(RUN, RUN + timedelta(hours=decision_age))
+        assert table["temperature_2m"].dropna().index.max() == RUN + timedelta(hours=last_hour)
+    assert data.run_table(RUN, RUN + timedelta(hours=8))["temperature_2m"]["oulu"].dropna().tolist() == [
+        float(h) for h in range(144)
+    ]
+
+
+@needs_db
+def test_older_incomplete_runs_are_completed_next_to_newer_ones(db, tmp_path):
+    seen = []
+    clock = FakeClock(RUN + timedelta(hours=6))
+    collector = _publishing_collector(db, tmp_path, clock, seen, full_after=timedelta(hours=13))
+    _run_live(collector, clock, RUN + timedelta(hours=18))
+    # The 00 UTC run is completed at 13 h although the 06 UTC run came at 12 h.
+    assert seen.count("2026-12-10T00:00") == 8
+    with db.connect() as conn:
+        end = conn.execute(
+            text("SELECT max(valid_from) FROM input_forecasts WHERE issued_at = :run AND value IS NOT NULL"),
+            {"run": RUN},
+        ).scalar_one()
+    assert end == RUN + timedelta(hours=143)
+
+
+@needs_db
+def test_short_run_is_not_refetched_forever(db, tmp_path):
+    seen = []
+    clock = FakeClock(RUN + timedelta(hours=6))
+    collector = _publishing_collector(db, tmp_path, clock, seen, final_hours=90)
+    _run_live(collector, clock, RUN + timedelta(hours=48))
+    assert seen.count("2026-12-10T00:00") <= 20  # hourly from 6 h to a day
+    clock.now = RUN + timedelta(days=10)
+    before = len(seen)
+    assert collector.fetch_weather_run(RUN, live=False) == 0
+    assert len(seen) == before
+
+
+@needs_db
+def test_backfill_completes_runs_stored_short(db, tmp_path):
+    seen = []
+    clock = FakeClock(RUN + timedelta(hours=6))
+    collector = _publishing_collector(db, tmp_path, clock, seen)
+    collector.fetch_latest_weather(clock.now)
+    clock.now = RUN + timedelta(days=10)
+    days = (datetime(2026, 12, 10).date(), datetime(2026, 12, 11).date(), {"weather"})
+    collector.backfill(*days, now=clock.now, run_hours=(0,))
+    assert len(seen) == 2
+    with db.connect() as conn:
+        last = conn.execute(
+            text("SELECT max(valid_from) FROM input_forecasts WHERE value IS NOT NULL")
+        ).scalar_one()
+    assert last == RUN + timedelta(hours=143)
+    collector.backfill(*days, now=clock.now, run_hours=(0,))
+    assert len(seen) == 2  # complete and settled: costs nothing
