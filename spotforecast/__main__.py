@@ -418,6 +418,7 @@ def _forecaster_settings():
         level_correction_days=int(os.environ.get("LEVEL_CORRECTION_DAYS", "14") or 0),
         level_correction_mode=_correction_mode(),
         anchor_tau_hours=float(os.environ.get("LEVEL_ANCHOR_HOURS", "0") or 0),
+        continuity_tau_hours=float(os.environ.get("LEVEL_CONTINUITY_HOURS", "0") or 0),
     )
 
 

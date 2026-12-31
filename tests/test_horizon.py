@@ -342,3 +342,28 @@ def test_anchor_removes_the_step_after_the_last_known_hours():
         {"s": ("shift", 14), "a": ("shift", 14, 24)},
     )
     assert stats["a"]["1"]["start_mae_eur_mwh"] < stats["s"]["1"]["start_mae_eur_mwh"] / 2
+
+
+def test_continuity_starts_the_forecast_from_the_last_confirmed_price():
+    hours = pd.date_range("2026-12-20T22:00Z", periods=48, freq="h")
+    frame = pd.DataFrame({"p10": 40.0, "p50": 50.0, "p90": 60.0, "status": "ok"}, index=hours)
+    known = pd.Series(
+        [70.0, 80.0], index=[hours[0] - pd.Timedelta(hours=2), hours[0] - pd.Timedelta(hours=1)]
+    )
+    gap = service.continuity(frame, known, tau=12)
+    assert gap == 30.0
+    assert frame.loc[hours[0], "p50"] == 80.0  # no step at the boundary
+    assert frame.loc[hours[0], "p10"] == 70.0 and frame.loc[hours[0], "p90"] == 90.0
+    assert abs(frame.loc[hours[12], "p50"] - (50 + 30 * np.exp(-1))) < 1e-9
+    assert abs(frame.loc[hours[-1], "p50"] - 50.0) < 1.0  # nearly back to the model's level
+
+
+def test_continuity_needs_the_forecast_to_follow_the_last_known_hour():
+    hours = pd.date_range("2026-12-20T22:00Z", periods=24, freq="h")
+    frame = pd.DataFrame({"p10": 40.0, "p50": 50.0, "p90": 60.0, "status": "ok"}, index=hours)
+    gap_hour = pd.Series([80.0], index=[hours[0] - pd.Timedelta(hours=3)])
+    assert service.continuity(frame, gap_hour, tau=12) is None
+    assert (
+        service.continuity(frame, pd.Series([80.0], index=[hours[0] - pd.Timedelta(hours=1)]), tau=0) is None
+    )
+    assert (frame["p50"] == 50.0).all()

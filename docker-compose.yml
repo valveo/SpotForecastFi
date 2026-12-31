@@ -159,6 +159,7 @@ services:
       LEVEL_CORRECTION_DAYS: ${LEVEL_CORRECTION_DAYS:-14}
       LEVEL_CORRECTION_MODE: ${LEVEL_CORRECTION_MODE:-linear}
       LEVEL_ANCHOR_HOURS: ${LEVEL_ANCHOR_HOURS:-0}
+      LEVEL_CONTINUITY_HOURS: ${LEVEL_CONTINUITY_HOURS:-0}
     networks: [internal]
     volumes:
       - models:/data/models:ro
