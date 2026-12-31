@@ -54,12 +54,14 @@ class FeatureData:
         self._runs = runs.reset_index(drop=True)
         # Plain string labels per run (the loader may hand location/variable over as
         # categoricals to save memory; the feature code looks columns up by name).
-        self._by_run = {
-            run: g.astype({"variable": str, "location": str}).pivot_table(
+        # A run fetched while still being published gets its far hours from later fetches,
+        # so its tables are kept per availability time.
+        self._by_run = {}
+        for (run, available_at), g in w.groupby(["issued_at", "available_at"], observed=True):
+            table = g.astype({"variable": str, "location": str}).pivot_table(
                 index="valid_from", columns=["variable", "location"], values="value", aggfunc="last"
             )
-            for run, g in w.groupby("issued_at", observed=True)
-        }
+            self._by_run.setdefault(run, []).append((available_at, table))
         # The per-run tables hold everything the features need; drop the long table.
         self.weather = w.iloc[0:0]
 
@@ -74,6 +76,13 @@ class FeatureData:
         pos = self._runs["available_at"].searchsorted(decision, side="right")
         available = self._runs.iloc[:pos]["issued_at"]
         return sorted(available.unique(), reverse=True)[:limit]
+
+    def run_table(self, run: pd.Timestamp, decision: pd.Timestamp) -> pd.DataFrame:
+        """The part of a run that had been published by the decision time."""
+        first, *later = (table for available_at, table in self._by_run[run] if available_at <= decision)
+        for table in later:
+            first = first.combine_first(table)
+        return first
 
     def weather_run(self, decision: pd.Timestamp) -> pd.Timestamp | None:
         runs = self.weather_runs(decision, limit=1)
@@ -114,7 +123,7 @@ def _weather_block(data: FeatureData, decision: pd.Timestamp, hours: pd.Datetime
     table: pd.DataFrame | None = None
     age = pd.Series(np.nan, index=hours)
     for run in data.weather_runs(decision):
-        part = data._by_run[run].reindex(hours)
+        part = data.run_table(run, decision).reindex(hours)
         if "temperature_2m" in part.columns.get_level_values(0):
             covered = part["temperature_2m"].notna().any(axis=1) & age.isna()
             age[covered] = (decision - run).total_seconds() / 3600
