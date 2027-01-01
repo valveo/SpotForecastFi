@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from spotforecast.evaluation.backtest import run_backtest, summarise
-from spotforecast.features.weather_model import FeatureData, build_features, feature_names
+from spotforecast.features.weather_model import FeatureData, build_features, feature_names, official_holidays
 from spotforecast.models.baselines import same_hour_last_week
 from spotforecast.models.weather_model import ModelError, WeatherModel, conformal_shift, train, training_rows
 from spotforecast.timeutil import day_hours
@@ -150,3 +150,25 @@ def test_conformal_shift_is_an_order_statistic():
     assert conformal_shift(scores[::-1], 0.8) == 20.0
     assert conformal_shift(scores, 0.99) == 24.0  # rank beyond n: the largest score
     assert conformal_shift(np.array([-3.0, -1.0, -2.0]), 0.5) == -2.0
+
+
+def test_christmas_season_is_a_holiday_only_for_new_models(data):
+    rows = training_rows(data, date(2025, 7, 1), date(2025, 9, 30))
+    model = train(rows, LOCS, pd.Timestamp("2025-09-01T00:00Z"), {}, max_rounds=50)
+    assert model.manifest["holiday_calendar"]
+    prices, weather = synthetic(days=40, start="2025-12-10T00:00Z")
+    xmas = FeatureData(prices=prices, weather=weather, locations=LOCS)
+    hours = day_hours(date(2025, 12, 29))  # a working day inside the season
+    feats = build_features(xmas, pd.Timestamp("2025-12-27T08:00Z"), hours)
+    assert (feats["is_holiday"] == 1).all()
+    assert (official_holidays(hours) == 0).all()
+    assert (
+        build_features(xmas, pd.Timestamp("2025-12-27T08:00Z"), day_hours(date(2026, 1, 8)))["is_holiday"]
+        .eq(0)
+        .all()
+    )
+    # A model saved before the calendar sees the official holidays, as in its training.
+    old = WeatherModel(
+        model.booster, {k: v for k, v in model.manifest.items() if k != "holiday_calendar"}, model.quantiles
+    )
+    pd.testing.assert_frame_equal(old.predict(feats), model.predict(feats.assign(is_holiday=0.0)))

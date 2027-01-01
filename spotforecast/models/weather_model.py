@@ -24,7 +24,14 @@ import numpy as np
 import pandas as pd
 
 from spotforecast.evaluation.backtest import decision_times
-from spotforecast.features.weather_model import FEATURE_SCHEMA, FeatureData, build_features, feature_names
+from spotforecast.features.weather_model import (
+    FEATURE_SCHEMA,
+    HOLIDAY_CALENDAR,
+    FeatureData,
+    build_features,
+    feature_names,
+    official_holidays,
+)
 from spotforecast.timeutil import HELSINKI, day_hours, last_known_day
 
 MANIFEST_SCHEMA = "spotforecast.model/1"
@@ -144,6 +151,9 @@ class WeatherModel:
         """P10/P50/P90 per row; rows without weather are NaN (never guessed)."""
         if list(feats.columns) != self.features:
             raise ModelError("feature columns do not match the model's schema")
+        if self.manifest.get("holiday_calendar") != HOLIDAY_CALENDAR:
+            # Trained before the Christmas season counted as a holiday: keep its input.
+            feats = feats.assign(is_holiday=official_holidays(pd.DatetimeIndex(feats.index)))
         target = self.manifest.get("target", "level")
         base, scale = target_frame(feats, target)
         x = (feats if target == "level" else relative_prices(feats, base, scale)).to_numpy(dtype=float)
@@ -309,6 +319,7 @@ def train(
         "model_type": "lightgbm-quantile",
         "target": target,
         "feature_schema": FEATURE_SCHEMA,
+        "holiday_calendar": HOLIDAY_CALENDAR,
         "features": names,
         "weather": weather_meta,
         "training_cutoff": val_rows["decision_time"].max().isoformat(),
