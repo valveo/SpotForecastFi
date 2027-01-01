@@ -22,6 +22,11 @@ FEATURE_SCHEMA = "weather-v1"
 NEIGHBOURS = ("SE1", "SE3", "EE")
 QUARTER_HOUR_MARKET = pd.Timestamp("2025-10-01T00:00", tz=HELSINKI).tz_convert("UTC")
 _FI_HOLIDAYS = holidays.Finland(years=range(2015, 2040))
+# is_holiday also marks the Christmas season, 21 December to 6 January: prices stay low
+# between the public holidays too. Models trained before this have no holiday_calendar
+# in their manifest and get the official holidays only (official_holidays), the input
+# they were trained on.
+HOLIDAY_CALENDAR = "fi-christmas-season-1"
 # Each target hour takes its weather from the newest available run that covers it,
 # looking back this many runs (06/18 UTC runs are shorter than 00/12 UTC ones, and
 # the far end of the horizon may only be in an older, longer run).
@@ -87,6 +92,21 @@ class FeatureData:
     def weather_run(self, decision: pd.Timestamp) -> pd.Timestamp | None:
         runs = self.weather_runs(decision, limit=1)
         return runs[0] if runs else None
+
+
+def christmas_season(day) -> bool:
+    """21 December to 6 January."""
+    return (day.month == 12 and day.day >= 21) or (day.month == 1 and day.day <= 6)
+
+
+def is_holiday(hours: pd.DatetimeIndex) -> np.ndarray:
+    """1 on Finnish public holidays and in the Christmas season (Helsinki dates)."""
+    return np.array([int(d in _FI_HOLIDAYS or christmas_season(d)) for d in hours.tz_convert(HELSINKI).date])
+
+
+def official_holidays(hours: pd.DatetimeIndex) -> np.ndarray:
+    """1 on Finnish public holidays only: is_holiday before HOLIDAY_CALENDAR."""
+    return np.array([int(d in _FI_HOLIDAYS) for d in hours.tz_convert(HELSINKI).date])
 
 
 def feature_names(locations: tuple[str, ...]) -> list[str]:
@@ -188,7 +208,7 @@ def build_features(data: FeatureData, decision: pd.Timestamp, hours: pd.Datetime
             "hour_local": local.hour,
             "weekday": local.day_of_week,
             "month": local.month,
-            "is_holiday": [int(d in _FI_HOLIDAYS) for d in local.date],
+            "is_holiday": is_holiday(hours),
             "day_offset": [(d - decision_day).days for d in local.date],
             "hours_ahead": (hours - decision).total_seconds() / 3600,
             "quarter_hour_market": int(decision >= QUARTER_HOUR_MARKET),
